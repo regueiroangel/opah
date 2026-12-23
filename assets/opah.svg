@@ -1,39 +1,64 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Opah">
   <defs>
-    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#33506f"/>
-      <stop offset=".42" stop-color="#6f8fa8"/>
-      <stop offset=".68" stop-color="#d79a93"/>
-      <stop offset="1" stop-color="#e8705c"/>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8a128"/>
+      <stop offset="1" stop-color="#b86b10"/>
     </linearGradient>
-    <linearGradient id="fin" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ff6b52"/>
-      <stop offset="1" stop-color="#d9342b"/>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3eaf2"/>
     </linearGradient>
-    <clipPath id="in"><path d="M18 134C26 88 66 54 116 54c46 0 80 30 98 74-18 50-54 80-100 80-50 0-86-30-96-74Z"/></clipPath>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd563"/>
+      <stop offset=".55" stop-color="#f5b734"/>
+      <stop offset="1" stop-color="#e09216"/>
+    </linearGradient>
+    <linearGradient id="clasp" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff6b6b"/>
+      <stop offset=".52" stop-color="#de3d4e"/>
+      <stop offset="1" stop-color="#b5263a"/>
+    </linearGradient>
+    <linearGradient id="clasp-shade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7a3f04" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#7a3f04" stop-opacity=".32"/>
+    </linearGradient>
+    <clipPath id="back-clip">
+      <path d="M42 38h48c10 0 16 4 22 12l8 10c4 5 9 7 16 7h78c12.15 0 22 9.85 22 22v103c0 12.15-9.85 22-22 22H42c-12.15 0-22-9.85-22-22V60c0-12.15 9.85-22 22-22Z"/>
+    </clipPath>
+    <clipPath id="front-clip">
+      <rect x="20" y="92" width="216" height="122" rx="22"/>
+    </clipPath>
+    <clipPath id="clasp-clip">
+      <rect x="78" y="184" width="100" height="34" rx="12"/>
+    </clipPath>
   </defs>
-  <!-- fins -->
-  <g fill="url(#fin)">
-    <path d="M196 128c12-6 22-24 27-48 1-6 9-6 11 0 5 16 5 32-2 48 7 16 7 34 2 50-2 6-10 6-11 0-5-24-15-43-27-50Z"/>
-    <path d="M92 64c4-20 12-36 26-46 5-3 11 0 10 6-2 14 2 23 14 29 18 8 36 18 50 36l-10 14Z"/>
-    <path d="M108 198c0 16 6 30 18 40 5 4 11 1 10-5-2-13 3-21 15-27 14-7 26-16 34-28l-10-14Z"/>
+  <!-- back plate with tab -->
+  <path d="M42 38h48c10 0 16 4 22 12l8 10c4 5 9 7 16 7h78c12.15 0 22 9.85 22 22v103c0 12.15-9.85 22-22 22H42c-12.15 0-22-9.85-22-22V60c0-12.15 9.85-22 22-22Z" fill="url(#back)"/>
+  <g clip-path="url(#back-clip)">
+    <!-- subtle tab rim highlight -->
+    <path d="M42 38h48c10 0 16 4 22 12l8 10c4 5 9 7 16 7h78c12.15 0 22 9.85 22 22v3c0-12.15-9.85-22-22-22h-78c-7 0-12-2-16-7l-8-10c-6-8-12-12-22-12H42c-12.15 0-22 9.85-22 22v-3c0-12.15 9.85-22 22-22Z" fill="#ffe49e" opacity=".5"/>
+    <!-- tucked document sheet -->
+    <rect x="36" y="80" width="184" height="36" rx="10" fill="#7d4406" opacity=".24"/>
+    <rect x="36" y="77" width="184" height="36" rx="10" fill="url(#paper)"/>
+    <!-- subtle top shadow cast by front flap onto sheet -->
+    <rect x="20" y="89" width="216" height="24" rx="22" fill="#7d4406" opacity=".2"/>
   </g>
-  <!-- body -->
-  <path d="M18 134C26 88 66 54 116 54c46 0 80 30 98 74-18 50-54 80-100 80-50 0-86-30-96-74Z" fill="url(#body)"/>
-  <g clip-path="url(#in)">
-    <path d="M6 40h78c-14 28-20 60-20 92s8 66 24 92H6Z" fill="#fff" opacity=".10"/>
-    <g fill="#fff" opacity=".9">
-      <circle cx="112" cy="78" r="5"/><circle cx="142" cy="82" r="5"/><circle cx="168" cy="98" r="4.5"/>
-      <circle cx="98" cy="102" r="4.5"/><circle cx="188" cy="122" r="4"/><circle cx="172" cy="146" r="4.5"/>
-      <circle cx="152" cy="168" r="5"/><circle cx="124" cy="186" r="5"/><circle cx="96" cy="170" r="4.5"/>
-    </g>
+  <!-- front folder body -->
+  <rect x="20" y="92" width="216" height="122" rx="22" fill="url(#front)"/>
+  <g clip-path="url(#front-clip)">
+    <!-- top edge highlight -->
+    <path d="M42 92h172c12.15 0 22 9.85 22 22v3c0-12.15-9.85-22-22-22H42c-12.15 0-22 9.85-22 22v-3c0-12.15 9.85-22 22-22Z" fill="#fff4c7" opacity=".82"/>
+    <!-- bottom depth lip -->
+    <rect x="20" y="206" width="216" height="8" fill="#9c5808" opacity=".32"/>
+    <!-- soft elevation shadow behind clasp -->
+    <rect x="75" y="183" width="106" height="35" rx="14" fill="url(#clasp-shade)"/>
   </g>
-  <!-- the fin it flies with -->
-  <path d="M94 140c10-24 34-38 66-38 8 0 11 8 5 13-8 7-12 13-16 22-7 15-24 23-44 20-10-2-14-9-11-17Z" fill="url(#fin)"/>
-  <path d="M106 142c10-14 24-22 42-26M112 150c12-3 22-9 32-18" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="3" stroke-linecap="round"/>
-  <!-- face -->
-  <circle cx="58" cy="120" r="15" fill="#ffc94d"/>
-  <circle cx="57" cy="120" r="9.5" fill="#1c2733"/>
-  <circle cx="53.5" cy="116" r="3.2" fill="#fff"/>
-  <path clip-path="url(#in)" d="M16 144c8 6 18 7 27 2" fill="none" stroke="#1c2733" stroke-opacity=".65" stroke-width="4" stroke-linecap="round"/>
+  <!-- signature warm-blood clasp / drawer handle -->
+  <rect x="78" y="184" width="100" height="34" rx="12" fill="url(#clasp)"/>
+  <g clip-path="url(#clasp-clip)">
+    <path d="M90 184h76c6.63 0 12 5.37 12 12v2.5c0-6.63-5.37-12-12-12H90c-6.63 0-12 5.37-12 12V196c0-6.63 5.37-12 12-12Z" fill="#ffb8b8" opacity=".55"/>
+    <rect x="78" y="212" width="100" height="6" fill="#6b1120" opacity=".38"/>
+  </g>
+  <!-- drawer-pull slot -->
+  <rect x="110" y="198" width="36" height="5.5" rx="2.75" fill="#ffffff" opacity=".9"/>
 </svg>
