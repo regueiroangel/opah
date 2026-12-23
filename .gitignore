@@ -1,0 +1,5 @@
+build/
+.blood/
+.deps/
+__pycache__/
+/missing.txt

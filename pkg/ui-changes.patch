@@ -1,0 +1,1150 @@
+The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other files that are not needed here are left out.
+--- a/pkg/ui/package.blood
++++ b/pkg/ui/package.blood
+@@ -13,7 +13,6 @@
+         Dep { name: "ui.render_plan" },
+         Dep { name: "ui.tokens" },
+     ]
+-    test_deps: [Dep { name: "verify" }]
+     ffi: .Some { value: Ffi {
+         symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
+         common: Link { include_dirs: ["."] }
+@@ -49,11 +48,10 @@
+             c_sources: ["win/d3d12_win.c", "win/text_win.c", "win/shell_win.c", "win/uia_win.c"]
+             include_dirs: ["win", "mac"]
+             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+-            libs: ["d3d12", "dxgi", "dwrite", "dcomp", "dwmapi", "imm32", "ole32", "oleaut32", "dxguid", "user32", "gdi32"]
++            libs: ["d3d12", "dxgi", "dwrite", "dcomp", "dwmapi", "imm32", "ole32", "oleaut32", "dxguid", "user32", "gdi32", "shell32"]
+         }
+     } }
+     batches: [
+         Batch { name: "ui", include: ["pkg/ui/*.blood"], exclude: ["pkg/ui/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/*_tests.blood"] }
+     ]
+ }
+--- a/pkg/ui/app/package.blood
++++ b/pkg/ui/app/package.blood
+@@ -9,6 +9,5 @@
+     ]
+     batches: [
+         Batch { name: "ui.app", include: ["pkg/ui/app/*.blood"], exclude: ["pkg/ui/app/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/app/*_tests.blood"] }
+     ]
+ }
+\ No newline at end of file
+--- a/pkg/ui/authority/package.blood
++++ b/pkg/ui/authority/package.blood
+@@ -4,6 +4,5 @@
+     caps: []
+     batches: [
+         Batch { name: "ui.authority", include: ["pkg/ui/authority/*.blood"], exclude: ["pkg/ui/authority/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/authority/*_tests.blood"] }
+     ]
+ }
+--- a/pkg/ui/doc/package.blood
++++ b/pkg/ui/doc/package.blood
+@@ -4,6 +4,5 @@
+     caps: []
+     batches: [
+         Batch { name: "ui.doc", include: ["pkg/ui/doc/*.blood"], exclude: ["pkg/ui/doc/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/doc/*_tests.blood"] }
+     ]
+ }
+--- a/pkg/ui/handoff/package.blood
++++ b/pkg/ui/handoff/package.blood
+@@ -4,6 +4,5 @@
+     caps: []
+     batches: [
+         Batch { name: "ui.handoff", include: ["pkg/ui/handoff/*.blood"], exclude: ["pkg/ui/handoff/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/handoff/*_tests.blood"] }
+     ]
+ }
+--- a/pkg/ui/inbox/package.blood
++++ b/pkg/ui/inbox/package.blood
+@@ -6,6 +6,5 @@
+     caps: []
+     batches: [
+         Batch { name: "ui.inbox", include: ["pkg/ui/inbox/*.blood"], exclude: ["pkg/ui/inbox/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/inbox/*_tests.blood"] }
+     ]
+ }
+\ No newline at end of file
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -291,6 +291,12 @@
+     push(s, (HostEvent){ .kind = kind, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
+ }
+ 
++// opah: every button with the modifiers held (upstream Blood drops all but the left one).
++UI_LINUX_INTERNAL void push_button(LinuxShell *s, uint32_t kind, double x_pt, double y_pt, uint32_t button) {
++    uint32_t mods = (s->xkb_st ? xkb_mods(s->xkb_st) & 0xFu : 0u) | (button << 16);
++    push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
++}
++
+ UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
+     return (s && s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
+ }
+@@ -680,7 +686,8 @@
+     } else {
+         const char *wl = getenv("WAYLAND_DISPLAY");
+         const char *x = getenv("DISPLAY");
+-        ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
++        // opah: a panel stands at a place of its own, which only X11 can give it (Xwayland on Wayland)
++        ok = (s->is_panel && x && x[0] && open_x11(s)) || (wl && wl[0] && open_wayland(s)) || (x && x[0] && !s->is_panel && open_x11(s));
+         if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
+     }
+     if (!ok) {
+@@ -1542,6 +1549,24 @@
+     return ui_gpu_save_png(s->gpu, cpath) ? 1u : 0u;
+ }
+ 
++// opah: see wayland_grab. `what`: 0 whether the window must draw its own frame, 1 minimize, 2 maximize or back.
++uint64_t blood_ui_window_grab(uint64_t host, uint64_t edge) {
++    BORROW_SHELL(s, host);
++    return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_grab(s, (uint32_t)edge) : 0u;
++}
++// `what`: 0 the size of the screen (width << 32 | height), 1 a dock that keeps `keep` points of the screen's lower edge free, 2 the desktop, under
++// all windows, 3 only another place, 4 the keys, please.
++uint64_t blood_ui_window_place(uint64_t host, uint64_t what, float x, float y, float w, float h, float keep) {
++    BORROW_SHELL(s, host);
++    return s && !s->dead && s->kind == UI_SURFACE_XCB ? x11_place(s, (uint32_t)what, x, y, w, h, keep) : 0u;
++}
++uint64_t blood_ui_window_frame(uint64_t host, uint64_t what) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0u;
++    if (what == 0u) return s->deco == NULL ? 1u : 0u;
++    return wayland_frame_act(s, (uint32_t)what);
++}
++
+ uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx) {
+     BORROW_SHELL(s, host);
+     return s && s->gpu && ui_gpu_post_next(s->gpu, fn, ctx);
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -94,6 +94,7 @@
+     float         min_w_pt;
+     float         min_h_pt;
+     bool          fullscreen;
++    bool          maximized; // opah: as the compositor says
+     bool          animating;
+     atomic_bool   dead;
+     bool          focused;
+@@ -261,6 +262,7 @@
+ UI_LINUX_INTERNAL void     set_focus(LinuxShell *s, bool on);
+ UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
+ UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt);
++UI_LINUX_INTERNAL void     push_button(LinuxShell *s, uint32_t kind, double x_pt, double y_pt, uint32_t button);
+ UI_LINUX_INTERNAL float    ui_scale_of(const LinuxShell *s);
+ UI_LINUX_INTERNAL float    effective_scale(const LinuxShell *s);
+ UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out);
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -33,6 +33,11 @@
+ #define GLYPH_MAX_PX 256u
+ // The fallback face takes the slot after the last registrable one.
+ #define FALLBACK_SLOT UI_FACE_SLOTS
++// Faces found on demand for characters neither the run's face nor the fallback has. They take the
++// slots after FALLBACK_SLOT, and are few enough that one run never evicts a face it uses.
++#define EXTRA_FACES  32u
++// Characters no installed face has, kept so that Fontconfig is asked once for each.
++#define LACK_CAP     1024u
+ 
+ // Where a face slot's glyphs come from: a font file and the face inside it.
+ typedef struct {
+@@ -61,12 +66,13 @@
+     bool     used;
+ } GlyphEntry;
+ 
+-// One shaped glyph: its id in its face (the fallback face when fb), its advance and offsets in pixels.
++// One shaped glyph: its id in its face (the run's own face when 'from' is NULL), its advance and
++// offsets in pixels.
+ typedef struct {
+     uint32_t gid;
+     uint32_t cluster;
+     float    adv, dx, dy;
+-    bool     fb;
++    SizedFont *from;
+ } Shaped;
+ 
+ struct UiText {
+@@ -74,6 +80,9 @@
+     float        scale;
+     FaceFile     faces[UI_FACE_SLOTS];
+     FaceFile     fallback;
++    FaceFile     extra[EXTRA_FACES];
++    uint32_t     extra_count;
++    uint32_t     lack[LACK_CAP];
+     SizedFont    fonts[FONT_CACHE];
+     uint64_t     clock;
+     GlyphEntry   glyphs[GLYPH_CAP];
+@@ -83,7 +92,10 @@
+     // Set when a glyph did not fit: the next frame starts the atlas over before it shapes.
+     bool         atlas_full;
+     hb_buffer_t *buf;
++    // A stretch of a run that a stand-in face shapes.
++    hb_buffer_t *part;
+     Shaped       shaped[SHAPE_CAP];
++    uint8_t      level[SHAPE_CAP]; // the direction level of each byte of the line being shaped
+ };
+ 
+ static float srgb_to_lin(uint8_t c) {
+@@ -153,7 +165,8 @@
+     if (!t) return NULL;
+     t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1);
+     t->buf = hb_buffer_create();
+-    if (!t->atlas || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
++    t->part = hb_buffer_create();
++    if (!t->atlas || !hb_buffer_allocation_successful(t->buf) || !hb_buffer_allocation_successful(t->part) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
+         ui_text_destroy(t);
+         return NULL;
+     }
+@@ -181,6 +194,7 @@
+         if (t->fonts[i].used) drop_font(&t->fonts[i]);
+     }
+     if (t->buf) hb_buffer_destroy(t->buf);
++    if (t->part) hb_buffer_destroy(t->part);
+     if (t->ft) FT_Done_FreeType(t->ft);
+     free(t->atlas);
+     free(t);
+@@ -228,22 +242,10 @@
+     return found.set;
+ }
+ 
+-// Slot 'slot' at 'size_milli', made on first use and kept in a small LRU; a slot nobody filled
+-// is the regular sans.
+-static SizedFont *get_font(UiText *t, uint32_t slot, uint16_t size_milli) {
+-    // A zero size is the invalid/non-positive sentinel: draw nothing, never clamp up to 6 pt.
+-    if (!t || size_milli == 0u) return NULL;
+-    const FaceFile *ff;
+-    if (slot == FALLBACK_SLOT) {
+-        ff = &t->fallback;
+-    } else {
+-        if (slot >= UI_FACE_SLOTS || !t->faces[slot].set) slot = 0;
+-        ff = &t->faces[slot];
+-    }
+-    float pt = (float)size_milli / 16.0f;
+-    if (pt < 6.0f) pt = 6.0f;
+-    float q4 = roundf(pt * t->scale * 4.0f);
+-    uint32_t px_q4 = q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4);
++// The face of 'slot' at px_q4 quarter pixels, made on first use and kept in a small LRU.
++static SizedFont *get_font_px(UiText *t, uint32_t slot, uint32_t px_q4) {
++    const FaceFile *ff = slot < UI_FACE_SLOTS ? &t->faces[slot]
++        : (slot == FALLBACK_SLOT ? &t->fallback : &t->extra[slot - FALLBACK_SLOT - 1u]);
+     uint32_t key = (slot << 16) | px_q4;
+     uint32_t free_ix = FONT_CACHE, cold = FONT_CACHE;
+     for (uint32_t i = 0; i < FONT_CACHE; i++) {
+@@ -300,6 +302,62 @@
+     return f;
+ }
+ 
++// Slot 'slot' at 'size_milli', where a slot nobody filled is the regular sans.
++static SizedFont *get_font(UiText *t, uint32_t slot, uint16_t size_milli) {
++    // A zero size is the invalid/non-positive sentinel: draw nothing, never clamp up to 6 pt.
++    if (!t || size_milli == 0u) return NULL;
++    if (slot != FALLBACK_SLOT && (slot >= UI_FACE_SLOTS || !t->faces[slot].set)) slot = 0;
++    float pt = (float)size_milli / 16.0f;
++    if (pt < 6.0f) pt = 6.0f;
++    float q4 = roundf(pt * t->scale * 4.0f);
++    uint32_t px_q4 = q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4);
++    return get_font_px(t, slot, px_q4);
++}
++
++// A face at the size of 'f' that has the character 'cp': one found before, or the one Fontconfig
++// ranks first among those that cover it. NULL when no installed face does.
++static SizedFont *face_for(UiText *t, const SizedFont *f, uint32_t cp) {
++    uint32_t px_q4 = f->key & 0xFFFFu;
++    if (cp == 0 || t->lack[cp % LACK_CAP] == cp) return NULL;
++    for (uint32_t i = 0; i < t->extra_count; i++) {
++        SizedFont *x = get_font_px(t, FALLBACK_SLOT + 1u + i, px_q4);
++        if (x && FT_Get_Char_Index(x->ft, cp) != 0) return x;
++    }
++    SizedFont *found = NULL;
++    FcPattern *pat = t->extra_count < EXTRA_FACES ? FcPatternCreate() : NULL;
++    FcCharSet *want = pat ? FcCharSetCreate() : NULL;
++    if (want) {
++        FcCharSetAddChar(want, cp);
++        FcPatternAddCharSet(pat, FC_CHARSET, want);
++        FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
++        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"sans-serif");
++        FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
++        FcConfigSubstitute(NULL, pat, FcMatchPattern);
++        FcDefaultSubstitute(pat);
++        FcResult res = FcResultNoMatch;
++        FcPattern *m = FcFontMatch(NULL, pat, &res);
++        FcChar8 *file = NULL;
++        FcCharSet *has = NULL;
++        if (m && FcPatternGetCharSet(m, FC_CHARSET, 0, &has) == FcResultMatch && FcCharSetHasChar(has, cp) &&
++            FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file) {
++            FaceFile *x = &t->extra[t->extra_count];
++            int index = 0;
++            if (FcPatternGetInteger(m, FC_INDEX, 0, &index) != FcResultMatch) index = 0;
++            snprintf(x->path, sizeof(x->path), "%s", (const char *)file);
++            x->index = index;
++            x->set = true;
++            found = get_font_px(t, FALLBACK_SLOT + 1u + t->extra_count, px_q4);
++            if (found && FT_Get_Char_Index(found->ft, cp) == 0) found = NULL;
++            if (found) t->extra_count++;
++        }
++        if (m) FcPatternDestroy(m);
++        FcCharSetDestroy(want);
++    }
++    if (pat) FcPatternDestroy(pat);
++    if (!found) t->lack[cp % LACK_CAP] = cp;
++    return found;
++}
++
+ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t subbin) {
+     // slot and size 25 bits | glyph 24 | subpixel bin 2.
+     uint64_t key = ((uint64_t)f->key << 26) | ((uint64_t)(gid & 0xFFFFFFu) << 2) | (uint64_t)(subbin & 3u);
+@@ -358,40 +416,171 @@
+     return e;
+ }
+ 
+-// Shapes 'len' bytes into t->shaped; a glyph 'f' lacks comes from the fallback face. Answers the
+-// glyph count and, through width_px, their whole advance.
+-static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px) {
++// The face that has the character at byte 'at' of a run whose own face 'f' lacks it, or NULL.
++static SizedFont *stand_in(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, uint32_t at) {
++    uint32_t cp = ui_utf8_scalar_at(s, len, at);
++    return fb && FT_Get_Char_Index(fb->ft, cp) != 0 ? fb : face_for(t, f, cp);
++}
++
++// Bytes [from_byte, to_byte) of 's', all of one direction, shaped onto the end of the 'n' glyphs in
++// t->shaped. A stretch 'f' lacks is shaped again, whole, in the fallback face or else in any
++// installed face that has it, so that marks and joined letters stay right.
++static uint32_t shape_span(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, uint32_t from_byte, uint32_t to_byte, hb_direction_t way, uint32_t n, float *width_px) {
+     hb_buffer_clear_contents(t->buf);
+-    // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
+-    int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
+-    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
++    int hb_len = (int)len;
++    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, from_byte, (int)(to_byte - from_byte));
+     hb_buffer_guess_segment_properties(t->buf);
++    if (way == HB_DIRECTION_INVALID) way = hb_buffer_get_direction(t->buf);
++    else hb_buffer_set_direction(t->buf, way);
+     hb_shape(f->hb, t->buf, NULL, 0);
+     unsigned int count = 0;
+     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
+     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
+-    uint32_t n = count < SHAPE_CAP ? (uint32_t)count : SHAPE_CAP;
+-    float w = 0.0f;
+-    for (uint32_t i = 0; i < n; i++) {
+-        Shaped g = {
+-            .gid = info[i].codepoint, .cluster = info[i].cluster,
+-            .adv = (float)pos[i].x_advance / 64.0f,
+-            .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
+-            .fb = false,
+-        };
+-        if (g.gid == 0 && fb) {
+-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(s, len, g.cluster));
+-            if (fg && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+-                g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
+-            }
++    float w = *width_px;
++    for (uint32_t i = 0; i < count && n < SHAPE_CAP;) {
++        SizedFont *from = info[i].codepoint == 0 ? stand_in(t, f, fb, s, len, info[i].cluster) : NULL;
++        if (!from) {
++            Shaped g = {
++                .gid = info[i].codepoint, .cluster = info[i].cluster,
++                .adv = (float)pos[i].x_advance / 64.0f,
++                .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
++                .from = NULL,
++            };
++            t->shaped[n++] = g;
++            w += g.adv;
++            i++;
++            continue;
+         }
+-        t->shaped[i] = g;
+-        w += g.adv;
++        uint32_t j = i + 1;
++        while (j < count && info[j].codepoint == 0 &&
++               (info[j].cluster == info[j - 1].cluster || stand_in(t, f, fb, s, len, info[j].cluster) == from)) j++;
++        // Clusters rise along the glyphs of a left-to-right run and fall along a right-to-left one.
++        bool falls = HB_DIRECTION_IS_BACKWARD(way);
++        uint32_t lo = falls ? info[j - 1].cluster : info[i].cluster;
++        uint32_t hi = falls ? (i > 0 ? info[i - 1].cluster : to_byte) : (j < count ? info[j].cluster : to_byte);
++        hb_buffer_clear_contents(t->part);
++        if (hi > lo) hb_buffer_add_utf8(t->part, (const char *)s, hb_len, lo, (int)(hi - lo));
++        hb_buffer_guess_segment_properties(t->part);
++        hb_buffer_set_direction(t->part, way);
++        hb_shape(from->hb, t->part, NULL, 0);
++        unsigned int part_count = 0;
++        const hb_glyph_info_t *pi = hb_buffer_get_glyph_infos(t->part, &part_count);
++        const hb_glyph_position_t *pp = hb_buffer_get_glyph_positions(t->part, &part_count);
++        for (uint32_t k = 0; k < part_count && n < SHAPE_CAP; k++) {
++            Shaped g = {
++                .gid = pi[k].codepoint, .cluster = pi[k].cluster,
++                .adv = (float)pp[k].x_advance / 64.0f,
++                .dx = (float)pp[k].x_offset / 64.0f, .dy = (float)pp[k].y_offset / 64.0f,
++                .from = from,
++            };
++            t->shaped[n++] = g;
++            w += g.adv;
++        }
++        i = j;
+     }
+     *width_px = w;
+     return n;
+ }
+ 
++typedef enum { WAY_LEFT, WAY_RIGHT, WAY_NUMBER, WAY_NONE } Way;
++
++// How a character runs: to the right (WAY_LEFT, Latin and most others), to the left (Hebrew, Arabic
++// and their kin), as a number, or like what is around it.
++static Way way_of(uint32_t cp) {
++    if ((cp >= '0' && cp <= '9') || (cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u)) return WAY_NUMBER;
++    if ((cp >= 0x0590u && cp <= 0x08FFu) || cp == 0x200Fu || (cp >= 0xFB1Du && cp <= 0xFDFFu) ||
++        (cp >= 0xFE70u && cp <= 0xFEFEu) || (cp >= 0x10800u && cp <= 0x10FFFu) || (cp >= 0x1E800u && cp <= 0x1EFFFu)) return WAY_RIGHT;
++    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == 0x200Eu) return WAY_LEFT;
++    if (cp < 0xC0u || cp == 0xD7u || cp == 0xF7u || (cp >= 0x2000u && cp <= 0x2BFFu) || (cp >= 0x3000u && cp <= 0x3020u)) return WAY_NONE;
++    return WAY_LEFT;
++}
++
++static uint32_t scalar_bytes(uint8_t lead) {
++    return lead < 0xC0u ? 1u : lead < 0xE0u ? 2u : lead < 0xF0u ? 3u : 4u;
++}
++
++// Whether any character of the line runs to the left. Every such character starts at 0xD6 or above.
++static bool has_right_to_left(const uint8_t *s, uint32_t len) {
++    for (uint32_t i = 0; i < len; i++) {
++        if (s[i] >= 0xD6u && way_of(ui_utf8_scalar_at(s, len, i)) == WAY_RIGHT) return true;
++    }
++    return false;
++}
++
++// Fills t->level for a line with both directions in it: 0 to the right, 1 to the left, 2 to the right
++// inside that. The Unicode bidirectional rules without the explicit embeddings, which names and
++// labels do not have.
++static void set_levels(UiText *t, const uint8_t *s, uint32_t len) {
++    Way base = WAY_NONE;
++    for (uint32_t i = 0; i < len && base == WAY_NONE; i += scalar_bytes(s[i])) {
++        Way w = way_of(ui_utf8_scalar_at(s, len, i));
++        if (w == WAY_LEFT || w == WAY_RIGHT) base = w;
++    }
++    // First the way of each character; a number after Latin letters is part of them.
++    Way strong = base, last = WAY_NONE;
++    for (uint32_t i = 0; i < len;) {
++        uint32_t step = scalar_bytes(s[i]);
++        Way w = way_of(ui_utf8_scalar_at(s, len, i));
++        if (w == WAY_LEFT || w == WAY_RIGHT) strong = w;
++        if (w == WAY_NUMBER && strong == WAY_LEFT) w = WAY_LEFT;
++        // One separator between two digits, and a percent sign after one, belong to the number.
++        if (w == WAY_NONE && last == WAY_NUMBER) {
++            bool digit_next = i + 1u < len && way_of(ui_utf8_scalar_at(s, len, i + 1u)) == WAY_NUMBER;
++            if (s[i] == '%' || (digit_next && (s[i] == '.' || s[i] == ',' || s[i] == ':' || s[i] == '/'))) w = WAY_NUMBER;
++        }
++        last = w;
++        for (uint32_t k = 0; k < step && i < len; k++) t->level[i++] = (uint8_t)w;
++    }
++    // Then what has none takes that of both its sides when they agree, else that of the line.
++    Way before = base;
++    for (uint32_t i = 0; i < len;) {
++        if (t->level[i] != WAY_NONE) {
++            before = t->level[i] == WAY_LEFT ? WAY_LEFT : WAY_RIGHT;
++            i++;
++            continue;
++        }
++        uint32_t j = i;
++        while (j < len && t->level[j] == WAY_NONE) j++;
++        Way after = j == len ? base : t->level[j] == WAY_LEFT ? WAY_LEFT : WAY_RIGHT;
++        while (i < j) t->level[i++] = (uint8_t)(before == after ? before : base);
++    }
++    for (uint32_t i = 0; i < len; i++) {
++        t->level[i] = t->level[i] == WAY_RIGHT ? 1u : t->level[i] == WAY_LEFT && base == WAY_LEFT ? 0u : 2u;
++    }
++}
++
++// Shapes 'len' bytes into t->shaped, in the order they are drawn from left to right. Answers the
++// glyph count and, through width_px, their whole advance.
++static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px) {
++    *width_px = 0.0f;
++    // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
++    if (len > 0x7FFFFFFFu) len = 0x7FFFFFFFu;
++    if (len > SHAPE_CAP || !has_right_to_left(s, len)) return shape_span(t, f, fb, s, len, 0, len, HB_DIRECTION_INVALID, 0, width_px);
++    set_levels(t, s, len);
++    bool line_right = false;
++    for (uint32_t i = 0; i < len; i++) line_right = line_right || t->level[i] == 0u;
++    line_right = !line_right; // no byte at level 0: the line itself runs to the left
++    uint32_t n = 0;
++    // A line that runs to the left is drawn from its last stretch to its first. One that runs to the
++    // right is drawn forwards, except that each group above level 0 is drawn from its last stretch.
++    uint32_t lo = 0;
++    while (lo < len) {
++        uint32_t hi = lo;
++        if (line_right) hi = len;
++        else if (t->level[lo] == 0u) while (hi < len && t->level[hi] == 0u) hi++;
++        else while (hi < len && t->level[hi] != 0u) hi++;
++        uint32_t end = hi;
++        while (end > lo) {
++            uint32_t start = end - 1u;
++            while (start > lo && t->level[start - 1u] == t->level[end - 1u]) start--;
++            n = shape_span(t, f, fb, s, len, start, end, t->level[start] == 1u ? HB_DIRECTION_RTL : HB_DIRECTION_LTR, n, width_px);
++            end = start;
++        }
++        lo = hi;
++    }
++    return n;
++}
++
+ typedef struct {
+     blood_f16x4 color;
+     uint32_t    clip_ix;
+@@ -429,11 +618,11 @@
+ }
+ 
+ // Shaped glyphs [i0, i1) from pen x_px on the baseline base_px.
+-static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, uint32_t i0, uint32_t i1, float x_px, float base_px) {
++static void emit_range(UiText *t, Emit *em, SizedFont *f, uint32_t i0, uint32_t i1, float x_px, float base_px) {
+     float pen = x_px;
+     for (uint32_t i = i0; i < i1; i++) {
+         const Shaped *g = &t->shaped[i];
+-        emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
++        emit_glyph(t, em, g->from ? g->from : f, g->gid, pen + g->dx, base_px, g->dy);
+         pen += g->adv;
+     }
+ }
+@@ -462,7 +651,7 @@
+     float base = ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)
+         ? (tr->rect[1] * sc + (tr->rect[3] * sc + f->cap_px) * 0.5f)
+         : (tr->rect[1] * sc + (tr->rect[3] * sc + f->ascent_px - f->descent_px) * 0.5f);
+-    emit_range(t, em, f, fb, 0, keep, ox, base);
++    emit_range(t, em, f, 0, keep, ox, base);
+     if (keep < n && ell) {
+         float pen = ox;
+         for (uint32_t i = 0; i < keep; i++) pen += t->shaped[i].adv;
+@@ -483,6 +672,29 @@
+         uint32_t p1 = p0;
+         while (p1 < len && s[p1] != '\n') p1++;
+         float pw = 0.0f;
++        if (has_right_to_left(s + p0, p1 - p0)) {
++            // Glyphs of such a line are not in the order of its words: each line is shaped by itself.
++            uint32_t from = p0;
++            while (from < p1) {
++                if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
++                uint32_t end = from;
++                while (end < p1) {
++                    uint32_t word = end + (end > from ? 1u : 0u);
++                    while (word < p1 && s[word] != ' ') word++;
++                    (void)shape(t, f, fb, s + from, word - from, &pw);
++                    if (pw > box_w && end > from) break;
++                    end = word;
++                }
++                uint32_t n = shape(t, f, fb, s + from, end - from, &pw);
++                emit_range(t, em, f, 0, n, box_x, base);
++                lines++;
++                base += pitch;
++                from = end < p1 ? end + 1u : end;
++            }
++            if (p1 >= len) break;
++            p0 = p1 + 1;
++            continue;
++        }
+         uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw) : 0;
+         uint32_t start = 0;
+         do {
+@@ -498,7 +710,7 @@
+             }
+             uint32_t end = i, next = i;
+             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
+-            emit_range(t, em, f, fb, start, end, box_x, base);
++            emit_range(t, em, f, start, end, box_x, base);
+             lines++;
+             base += pitch;
+             start = next;
+@@ -620,6 +832,16 @@
+     return em.n - start;
+ }
+ 
++bool ui_text_advance(UiText *t, float scale, uint32_t face, uint16_t size_milli, const uint8_t *text, uint32_t len, float *px) {
++    if (!t || scale != t->scale) return false;
++    SizedFont *fb = get_font(t, FALLBACK_SLOT, size_milli);
++    SizedFont *f = get_font(t, face, size_milli);
++    if (!f) return false;
++    if (fb && !fb->used) fb = get_font(t, FALLBACK_SLOT, size_milli);
++    (void)shape(t, f, fb == f ? NULL : fb, text, len, px);
++    return true;
++}
++
+ bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
+     if (!t || t->dirty_y1 <= t->dirty_y0) return false;
+     *y0 = t->dirty_y0;
+@@ -721,6 +943,11 @@
+     return 0;
+ }
+ 
++bool ui_text_advance(UiText *t, float scale, uint32_t face, uint16_t size_milli, const uint8_t *text, uint32_t len, float *px) {
++    (void)t; (void)scale; (void)face; (void)size_milli; (void)text; (void)len; (void)px;
++    return false;
++}
++
+ bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
+     (void)t; (void)y0; (void)y1;
+     errno = ENOSYS;
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -177,6 +177,8 @@
+ bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
+ const uint8_t *ui_text_atlas(const UiText *t);
+ float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
++// The width in pixels of a line as it will be drawn, stand-in faces included; false when 't' cannot tell.
++bool           ui_text_advance(UiText *t, float scale, uint32_t face, uint16_t size_milli, const uint8_t *text, uint32_t len, float *px);
+ // out[0..4] = ascent, descent (positive), leading, cap height in points.
+ bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
+ 
+@@ -188,6 +190,7 @@
+     void         *display;    // struct wl_display * or xcb_connection_t *
+     void         *wl_surface; // struct wl_surface *
+     uint32_t      xcb_window;
++    bool          clear;      // opah: what is not drawn shows the desktop
+ } UiSurface;
+ 
+ // GPU (wgpu_linux.c, for shell_linux.c): instanced quads, glyphs, strokes and images through the
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -465,7 +465,7 @@
+     (void)p; (void)t;
+     LinuxShell *s = d;
+     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+-    if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
++    if (button >= 0x110u && button <= 0x112u) push_button(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y, button - 0x110u);
+ }
+ // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+@@ -473,7 +473,7 @@
+     LinuxShell *s = d;
+     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+     double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
+-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = clamp_fp16(dy), .t_ns = mono_ns() });
++    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = s->xkb_st ? xkb_mods(s->xkb_st) & 0xFu : 0u, .b = clamp_fp16(dy), .t_ns = mono_ns() });
+ }
+ static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+ static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
+@@ -583,9 +583,11 @@
+     s->pending_w = w;
+     s->pending_h = h;
+     s->pending_full = false;
++    s->maximized = false;
+     const uint32_t *st;
+     wl_array_for_each(st, states) {
+         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
++        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->maximized = true;
+     }
+ }
+ static void top_close(void *d, struct xdg_toplevel *t) {
+@@ -1223,3 +1225,26 @@
+ #else
+ typedef int ui_linux_wayland_stub_t;
+ #endif
++
++// opah: a frame of the window's own, for compositors that draw none (GNOME). `edge` 0 moves the
++// window with the held button; 1 top, 2 bottom, 4 left, 8 right and their sums resize it.
++static uint64_t wayland_grab(LinuxShell *s, uint32_t edge) {
++    WlClipState *cs = wl_clip_find(s);
++    if (!cs || !cs->has_serial || !s->wl_seat || !s->xdg_top) return 0u;
++    if (edge == 0u) xdg_toplevel_move(s->xdg_top, s->wl_seat, cs->last_serial);
++    else xdg_toplevel_resize(s->xdg_top, s->wl_seat, cs->last_serial, edge);
++    // The compositor keeps the pointer from here on, its release too: end the press here.
++    push_button(s, EV_UP, s->ptr_x, s->ptr_y, 0u);
++    (void)wl_display_flush(s->wl_dpy);
++    return 1u;
++}
++static uint64_t wayland_frame_act(LinuxShell *s, uint32_t what) {
++    if (!s->xdg_top) return 0u;
++    if (what == 1u) xdg_toplevel_set_minimized(s->xdg_top);
++    if (what == 2u) {
++        if (s->maximized) xdg_toplevel_unset_maximized(s->xdg_top);
++        else xdg_toplevel_set_maximized(s->xdg_top);
++    }
++    (void)wl_display_flush(s->wl_dpy);
++    return 1u;
++}
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -60,6 +60,7 @@
+ } Image;
+ 
+ struct UiGpu {
++    bool                clear;
+     UiLinuxPostPass     post_next;
+     void               *post_ctx;
+     WGPUInstance        instance;
+@@ -296,6 +297,13 @@
+     for (size_t i = 0; i < caps.alphaModeCount; i++) {
+         if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }
+     }
++    // (a driver that offers neither leaves the window opaque)
++    bool blends = false;
++    for (size_t i = 0; g->clear && i < caps.alphaModeCount; i++) {
++        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) { g->alpha_mode = WGPUCompositeAlphaMode_Premultiplied; blends = true; break; }
++        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Inherit) { g->alpha_mode = WGPUCompositeAlphaMode_Inherit; blends = true; }
++    }
++    g->clear = blends;
+     wgpuSurfaceCapabilitiesFreeMembers(caps);
+ }
+ 
+@@ -454,6 +462,7 @@
+     g->height_pt = height_pt > 0 ? height_pt : 1u;
+     g->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
+     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
++    g->clear = surf && surf->clear;
+     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+ 
+@@ -1058,7 +1067,7 @@
+     ca.view = view;
+     ca.loadOp = WGPULoadOp_Clear;
+     ca.storeOp = WGPUStoreOp_Store;
+-    ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
++    ca.clearValue = g->post_next || g->clear ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
+     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+     rpd.colorAttachmentCount = 1;
+     rpd.colorAttachments = &ca;
+@@ -2003,7 +2012,9 @@
+     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
+     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
+     double w_px = 0.0;
++    bool lacks = false;
+     for (unsigned int i = 0; i < count; i++) {
++        if (info[i].codepoint == 0u) lacks = true;
+         if (info[i].codepoint == 0u && fb && fb->used) {
+             FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
+             if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+@@ -2013,6 +2024,9 @@
+         }
+         w_px += (double)pos[i].x_advance / 64.0;
+     }
++    // What the face lacks is drawn in other faces, chosen character by character: ask the one that draws.
++    float drawn = 0.0f;
++    if (lacks && !custom_family && ui_text_advance(t, sc, face, size_milli, text, (uint32_t)text_len, &drawn)) w_px = drawn;
+     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
+     if (cacheable) {
+         MeasureWidthEntry *we = &g_measure.widths[wslot];
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1006,17 +1006,38 @@
+     // XCB value list entries must match ascending numeric order of XCB_CW_* bitmasks:
+     // BACK_PIXEL (1<<1) < OVERRIDE_REDIRECT (1<<9) < EVENT_MASK (1<<11).
+     uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+-    uint32_t vals[3];
++    uint32_t vals[5];
+     uint32_t vi = 0;
+-    vals[vi++] = scr->black_pixel;
++    // opah: a panel has a visual with alpha, so that the desktop shows around what it draws
++    uint8_t depth = XCB_COPY_FROM_PARENT;
++    xcb_visualid_t visual = scr->root_visual;
++    if (s->is_panel) {
++        for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(scr); d.rem && visual == scr->root_visual; xcb_depth_next(&d)) {
++            if (d.data->depth != 32) continue;
++            for (xcb_visualtype_iterator_t t = xcb_depth_visuals_iterator(d.data); t.rem; xcb_visualtype_next(&t)) {
++                if (t.data->_class == XCB_VISUAL_CLASS_TRUE_COLOR) { visual = t.data->visual_id; depth = 32; break; }
++            }
++        }
++    }
++    vals[vi++] = depth == 32 ? 0u : scr->black_pixel;
++    if (depth == 32) { // (a window of another depth than its parent's must name its border and colormap)
++        mask |= XCB_CW_BORDER_PIXEL;
++        vals[vi++] = 0u;
++    }
+     if (override_redirect) {
+         mask |= XCB_CW_OVERRIDE_REDIRECT;
+         vals[vi++] = 1u;
+     }
+     vals[vi++] = ev_mask;
++    if (depth == 32) {
++        xcb_colormap_t map = xcb_generate_id(s->xcb);
++        xcb_create_colormap(s->xcb, XCB_COLORMAP_ALLOC_NONE, map, scr->root, visual);
++        mask |= XCB_CW_COLORMAP;
++        vals[vi++] = map;
++    }
+     s->xwin = xcb_generate_id(s->xcb);
+-    xcb_create_window(s->xcb, XCB_COPY_FROM_PARENT, s->xwin, scr->root, 0, 0, (uint16_t)s->w_pt, (uint16_t)s->h_pt, 0,
+-                      XCB_WINDOW_CLASS_INPUT_OUTPUT, scr->root_visual, mask, vals);
++    xcb_create_window(s->xcb, depth, s->xwin, scr->root, 0, 0, (uint16_t)s->w_pt, (uint16_t)s->h_pt, 0,
++                      XCB_WINDOW_CLASS_INPUT_OUTPUT, visual, mask, vals);
+     uint32_t tlen = (uint32_t)strlen(s->title);
+     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, tlen, s->title);
+     xcb_atom_t net_wm_name = intern(s->xcb, "_NET_WM_NAME");
+@@ -1063,7 +1084,7 @@
+     x11_set_identity(s);
+     if (ui_shell_core_is_visible(&s->core)) xcb_map_window(s->xcb, s->xwin);
+     xcb_flush(s->xcb);
+-    UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin };
++    UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin, .clear = depth == 32 };
+     s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, s->scale);
+     s->kind = UI_SURFACE_XCB;
+     return s->gpu != NULL;
+@@ -1137,10 +1158,11 @@
+         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
+             if (!s->ignores_mouse) {
+                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
+-                if (bp->detail == 1) {
+-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
++                if (bp->detail >= 1 && bp->detail <= 3) {
++                    uint32_t which = bp->detail == 1 ? 0u : bp->detail == 3 ? 1u : 2u;
++                    push_button(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s), which);
+                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+-                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
++                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = s->xkb_st ? xkb_mods(s->xkb_st) & 0xFu : 0u, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
+                 }
+             }
+         } else if (type == XCB_SELECTION_CLEAR) {
+@@ -1463,6 +1485,51 @@
+     xcb_flush(s->xcb);
+ }
+ 
++static void x11_set_atoms(LinuxShell *s, const char *name, const char *a, const char *b) {
++    xcb_atom_t v[2] = { intern(s->xcb, a), b ? intern(s->xcb, b) : XCB_ATOM_NONE };
++    xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, intern(s->xcb, name), XCB_ATOM_ATOM, 32, b ? 2 : 1, v);
++}
++
++// opah: see blood_ui_window_place. The kind of window is set before it is shown.
++static uint64_t x11_place(LinuxShell *s, uint32_t what, float x, float y, float w, float h, float keep) {
++    if (!s->xcb || !s->xwin) return 0;
++    float es = effective_scale(s);
++    if (what == 0) return ((uint64_t)((float)s->xscr_w / es) << 32) | (uint64_t)((float)s->xscr_h / es);
++    if (what == 4) {
++        xcb_client_message_event_t cm;
++        memset(&cm, 0, sizeof(cm));
++        cm.response_type = XCB_CLIENT_MESSAGE;
++        cm.format = 32;
++        cm.window = s->xwin;
++        cm.type = intern(s->xcb, "_NET_ACTIVE_WINDOW");
++        cm.data.data32[0] = 2; // (as a pager: a dock is given no keys by a click)
++        xcb_send_event(s->xcb, 0, s->xroot, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, (const char *)&cm);
++        xcb_flush(s->xcb);
++        return 1;
++    }
++    if (what == 1) {
++        x11_set_atoms(s, "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DOCK", NULL);
++        x11_set_atoms(s, "_NET_WM_STATE", "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STICKY");
++        uint32_t strut[12] = { 0 };
++        strut[3] = (uint32_t)lroundf(keep * es);
++        strut[10] = (uint32_t)lroundf(x * es);
++        strut[11] = (uint32_t)lroundf((x + w) * es) - 1u;
++        xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, intern(s->xcb, "_NET_WM_STRUT"), XCB_ATOM_CARDINAL, 32, 4, strut);
++        xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, intern(s->xcb, "_NET_WM_STRUT_PARTIAL"), XCB_ATOM_CARDINAL, 32, 12, strut);
++    }
++    if (what == 2) {
++        x11_set_atoms(s, "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP", NULL);
++        x11_set_atoms(s, "_NET_WM_STATE", "_NET_WM_STATE_BELOW", "_NET_WM_STATE_STICKY");
++    }
++    // (USPosition and PPosition: the window manager leaves the place to the program)
++    uint32_t hints[18] = { 1u | 4u };
++    xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_NORMAL_HINTS, XCB_ATOM_WM_SIZE_HINTS, 32, 18, hints);
++    uint32_t v[4] = { (uint32_t)lroundf(x * es), (uint32_t)lroundf(y * es), (uint32_t)lroundf(w * es), (uint32_t)lroundf(h * es) };
++    xcb_configure_window(s->xcb, s->xwin, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, v);
++    xcb_flush(s->xcb);
++    return 1;
++}
++
+ UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s) {
+     if (!s->xcb) return 0;
+     // _NET_WM_STATE_TOGGLE (2) of the fullscreen state, sent to the root as the EWMH asks.
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -1395,7 +1395,8 @@
+             NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
+             inbox_push(s, (HostEvent){
+                 .kind = 4u,
+-                .mods = translate_mods(e.modifierFlags),
++                // opah: Control and a click is the right button here, as in the rest of macOS.
++                .mods = translate_mods(e.modifierFlags) | ((e.modifierFlags & NSEventModifierFlagControl) ? 1u << 16 : 0u),
+                 .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                 .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                 .t_ns = shell_now_ns(s),
+@@ -3078,8 +3079,19 @@
+                                 .t_ns = ts,
+                             });
+                         }
+-                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
++                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged
++                               || t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp) {
+                         bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
++                        // opah: the other two buttons, with the button in bits 16 and 17 as the hosts of Linux send it.
++                        if (dst->metal_view && !(has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow))) && (e.type != NSEventTypeOtherMouseDown || e.buttonNumber == 2)) {
++                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
++                            bool down = t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown;
++                            uint32_t button = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp) ? 2u : 1u;
++                            if (!down || NSPointInRect(pt, dst->metal_view.bounds)) inbox_push(dst, (HostEvent){
++                                .kind = t == NSEventTypeRightMouseDragged ? 3u : (down ? 4u : 5u),
++                                .mods = translate_mods(e.modifierFlags) | (t == NSEventTypeRightMouseDragged ? 0u : button << 16),
++                                .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
++                        }
+                         if (!over_overlay) {
+                             end_shell_borrow(dst);
+                             dst = NULL;
+@@ -6373,3 +6385,29 @@
+ 
+ uint64_t blood_ui_capabilities(void) { return UI_CAP_MAC_ALL; }
+ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mono_ns(); }
++
++// opah: the system draws the frame of a window, so there is nothing to grab or press here.
++uint64_t blood_ui_window_grab(uint64_t host, uint64_t edge) { (void)host; (void)edge; return 0u; }
++uint64_t blood_ui_window_frame(uint64_t host, uint64_t what) { (void)host; (void)what; return 0u; }
++
++// `what`: 0 the size of the screen (width << 32 | height), 1 a dock over all windows (macOS lets no program keep a part of the screen free),
++// 2 the desktop, under all windows, 3 only another place, 4 the keys, please. Places count from the upper left corner.
++uint64_t blood_ui_window_place(uint64_t host, uint64_t what, float x, float y, float w, float h, float keep) {
++    (void)keep;
++    BORROW_SHELL(s, host);
++    if (!s || !s->window) return 0u;
++    @autoreleasepool {
++        NSScreen *screen = [NSScreen screens].firstObject;
++        if (!screen) return 0u;
++        NSRect all = screen.frame;
++        if (what == 0u) return ((uint64_t)all.size.width << 32) | (uint64_t)all.size.height;
++        if (what == 4u) { [s->window makeKeyAndOrderFront:nil]; return 1u; }
++        if (what == 1u) s->window.level = NSStatusWindowLevel;
++        if (what == 2u) s->window.level = CGWindowLevelForKey(kCGDesktopIconWindowLevelKey);
++        s->has_origin = true;
++        s->win_x = x;
++        s->win_y = (float)(all.size.height - (CGFloat)y - (CGFloat)h);
++        [s->window setFrame:NSMakeRect((CGFloat)s->win_x, (CGFloat)s->win_y, (CGFloat)w, (CGFloat)h) display:YES];
++    }
++    return 1u;
++}
+--- a/pkg/ui/render_plan/package.blood
++++ b/pkg/ui/render_plan/package.blood
+@@ -4,6 +4,5 @@
+     caps: []
+     batches: [
+         Batch { name: "ui.render_plan", include: ["pkg/ui/render_plan/*.blood"], exclude: ["pkg/ui/render_plan/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/render_plan/*_tests.blood"] }
+     ]
+ }
+--- a/pkg/ui/tokens/package.blood
++++ b/pkg/ui/tokens/package.blood
+@@ -6,6 +6,5 @@
+     caps: []
+     batches: [
+         Batch { name: "ui.tokens", include: ["pkg/ui/tokens/*.blood"], exclude: ["pkg/ui/tokens/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/tokens/*.blood"] }
+     ]
+ }
+--- a/pkg/ui/win/shell_win.c
++++ b/pkg/ui/win/shell_win.c
+@@ -25,6 +25,7 @@
+ #endif
+ #include <windows.h>
+ #include <objbase.h>
++#include <shellapi.h>
+ #include <dwmapi.h>
+ #include <imm.h>
+ #include <math.h>
+@@ -1259,6 +1260,26 @@
+             return 0;
+         }
+ 
++        // opah: the other two buttons, with the button in bits 16 and 17 as the hosts of Linux send it.
++        case WM_RBUTTONDOWN:
++        case WM_RBUTTONUP:
++        case WM_MBUTTONDOWN:
++        case WM_MBUTTONUP: {
++            bool down = msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
++            uint32_t button = (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 1u : 2u;
++            if (down) SetCapture(hwnd);
++            else if (GetCapture() == hwnd && (wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0) ReleaseCapture();
++            float es = effective_scale(s);
++            (void)push_event_shell(s, (HostEvent){
++                .kind = down ? EV_DOWN : EV_UP,
++                .mods = win_current_mods() | (button << 16),
++                .a = clamp_fp16((double)win_lparam_x(lp) / (double)es),
++                .b = clamp_fp16((double)win_lparam_y(lp) / (double)es),
++                .t_ns = mono_ns(),
++            });
++            return 0;
++        }
++
+         case WM_MOUSEWHEEL: {
+             short delta = (short)HIWORD(wp);
+             double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;
+@@ -3612,3 +3633,34 @@
+ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
+     return ui_win_clipboard_set_utf8(host, text, len) ? 1 : 0;
+ }
++
++// opah: the system draws the frame of a window, so there is nothing to grab or press here.
++uint64_t blood_ui_window_grab(uint64_t host, uint64_t edge) { (void)host; (void)edge; return 0uLL; }
++uint64_t blood_ui_window_frame(uint64_t host, uint64_t what) { (void)host; (void)what; return 0uLL; }
++
++// `what`: 0 the size of the screen (width << 32 | height), 1 a dock that keeps `keep` points of the screen's lower edge free, 2 the desktop, under
++// all windows, 3 only another place, 4 the keys, please.
++uint64_t blood_ui_window_place(uint64_t host, uint64_t what, float x, float y, float w, float h, float keep) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->hwnd) return 0uLL;
++    double sc = s->scale > 0.0f ? (double)s->scale : 1.0;
++    if (what == 0uLL) {
++        return ((uint64_t)(GetSystemMetrics(SM_CXSCREEN) / sc) << 32) | (uint64_t)(GetSystemMetrics(SM_CYSCREEN) / sc);
++    }
++    if (what == 4uLL) return SetForegroundWindow(s->hwnd) ? 1uLL : 0uLL;
++    int px = (int)llround(x * sc), py = (int)llround(y * sc), pw = (int)llround(w * sc), ph = (int)llround(h * sc);
++    if (what == 1uLL) {
++        // An "appbar": Windows takes its edge off the work area until the program ends.
++        APPBARDATA bar = { .cbSize = sizeof(bar), .hWnd = s->hwnd, .uCallbackMessage = WM_APP + 77u, .uEdge = ABE_BOTTOM };
++        SHAppBarMessage(ABM_NEW, &bar);
++        bar.rc = (RECT){ px, GetSystemMetrics(SM_CYSCREEN) - (int)llround(keep * sc), px + pw, GetSystemMetrics(SM_CYSCREEN) };
++        SHAppBarMessage(ABM_SETPOS, &bar);
++    }
++    HWND after = what == 1uLL ? HWND_TOPMOST : (what == 2uLL ? HWND_BOTTOM : NULL);
++    if (what == 2uLL) SetWindowLongPtrW(s->hwnd, GWL_EXSTYLE, (GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE) & ~(LONG_PTR)WS_EX_TOPMOST);
++    s->has_origin = true;
++    s->win_x = x;
++    s->win_y = y;
++    UINT flags = SWP_NOACTIVATE | (after ? 0u : SWP_NOZORDER);
++    return SetWindowPos(s->hwnd, after, px, py, pw, ph, flags) ? 1uLL : 0uLL;
++}
+--- a/pkg/ui/win/text_win.c
++++ b/pkg/ui/win/text_win.c
+@@ -873,7 +873,18 @@
+         IDWriteFontFace *run_face = NULL;
+         bool release_run_face = false;
+ 
+-        if (base_family != NULL) {
++        // opah: Latin text that the face has itself needs no search for another face. The last letter stays out if a mark may join it.
++        uint32_t own = 0u;
++        if (slot->face) {
++            UINT32 cps[256]; UINT16 ids[256];
++            while (own < 256u && pos + own < wlen && wstr[pos + own] >= 0x20 && wstr[pos + own] < 0x250) { cps[own] = wstr[pos + own]; own++; }
++            if (own > 0u && FAILED(slot->face->lpVtbl->GetGlyphIndices(slot->face, cps, own, ids))) own = 0u;
++            for (uint32_t k = 0u; k < own; k++) if (ids[k] == 0u) own = k;
++            if (own > 0u && pos + own < wlen && wstr[pos + own] >= 0x300) own--;
++        }
++        if (own > 0u) {
++            mapped_len = own;
++        } else if (base_family != NULL) {
+             HRESULT hr = t->fallback->lpVtbl->MapCharacters(
+                 t->fallback, &src.iface, pos, wlen - pos,
+                 base_col, base_family, slot->weight,
+--- /dev/null
++++ b/pkg/ui/window/frame.blood
+@@ -0,0 +1,36 @@
++/// opah: what a window needs to draw its own frame, where the desktop draws none (GNOME on Wayland).
++namespace ui
++
++pub extern service WindowFrame {
++    /// Moves (`edge` 0) or resizes the window with the button that is held: 1 top, 2 bottom, 4 left, 8 right, and their sums.
++    fn grab(host: u64, edge: u64) -> u64 = "blood_ui_window_grab"
++    fn frame(host: u64, what: u64) -> u64 = "blood_ui_window_frame"
++    fn place(host: u64, what: u64, x: f32, y: f32, w: f32, h: f32, keep: f32) -> u64 = "blood_ui_window_place"
++}
++
++pub fn Window.grab(sh: ui.Window, edge: u8) needs { ui.WindowFrame } { let _ = ui.WindowFrame.grab(sh.core.host_handle(), edge.to_u64()) }
++
++/// Whether the desktop leaves the frame to the window.
++pub fn Window.is_bare(sh: ui.Window) -> bool needs { ui.WindowFrame } { ui.WindowFrame.frame(sh.core.host_handle(), 0) == 1 }
++
++pub fn Window.minimize(sh: ui.Window) needs { ui.WindowFrame } { let _ = ui.WindowFrame.frame(sh.core.host_handle(), 1) }
++
++/// The size of the screen in points; nothing where a window cannot be placed.
++pub fn Window.screen(sh: ui.Window) -> Option<(f32, f32)> needs { ui.WindowFrame } {
++    let size = ui.WindowFrame.place(sh.core.host_handle(), 0, 0.0, 0.0, 0.0, 0.0, 0.0)
++    if size == 0 { .None } else { .Some(((size >> 32).to_f32(), (size & 0xffffffff).to_f32())) }
++}
++
++/// Makes a hidden panel the dock, over all windows; the lowest `keep` points of the screen stay free of others.
++pub fn Window.be_dock(sh: ui.Window, x: f32, y: f32, w: f32, h: f32, keep: f32) -> bool needs { ui.WindowFrame } { ui.WindowFrame.place(sh.core.host_handle(), 1, x, y, w, h, keep) == 1 }
++
++/// Makes a hidden panel the desktop, under all windows.
++pub fn Window.be_desktop(sh: ui.Window, x: f32, y: f32, w: f32, h: f32) -> bool needs { ui.WindowFrame } { ui.WindowFrame.place(sh.core.host_handle(), 2, x, y, w, h, 0.0) == 1 }
++
++pub fn Window.place(sh: ui.Window, x: f32, y: f32, w: f32, h: f32) -> bool needs { ui.WindowFrame } { ui.WindowFrame.place(sh.core.host_handle(), 3, x, y, w, h, 0.0) == 1 }
++
++/// Asks for the keys, which a dock does not get by a click.
++pub fn Window.take_keys(sh: ui.Window) -> bool needs { ui.WindowFrame } { ui.WindowFrame.place(sh.core.host_handle(), 4, 0.0, 0.0, 0.0, 0.0, 0.0) == 1 }
++
++/// Fills the screen, or goes back.
++pub fn Window.maximize(sh: ui.Window) needs { ui.WindowFrame } { let _ = ui.WindowFrame.frame(sh.core.host_handle(), 2) }
+--- a/pkg/ui/window/run.blood
++++ b/pkg/ui/window/run.blood
+@@ -64,12 +64,24 @@
+ }
+ 
+ priv fn run_present<Msg>(mut sh: ui.Window, mut w: ui.Scene<Msg>, kind: FrameKind) needs { ui.WindowHost } {
+-    let active = w.wants_frame()
++    // A timer still to fire does not keep the display link running: run_advance makes its tick.
++    let active = w.wants_frame_now()
+     if !(kind is FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+-        let _ = ui.present_with_anim(mut sh, mut w, kind, active, w.wants_frame_now())
++        let _ = ui.present_with_anim(mut sh, mut w, kind, active, active)
+     }
+ }
+ 
++/// How long to sleep for events, at most `wait_ms`: a frame while something moves, or until the next timer.
++priv fn quiet_wait<Msg>(w: ui.Scene<Msg>, wait_ms: u64) -> u64 needs { ui.WindowHost } {
++    let wait = if w.wants_frame_now() { std.num.min<u64>(wait_ms, 16) } else { wait_ms }
++    if w.next_deadline_ns() is .Some(due) {
++        let now = ui.WindowHost.now_ns()
++        let left = if due > now { (due - now) / 1000000 + 1 } else { 0 }
++        wait = std.num.min<u64>(wait, left)
++    }
++    wait
++}
++
+ priv fn run_advance<Msg: std.Clone>(
+     move d: RunDriver,
+     mut sh: ui.Window,
+@@ -104,9 +116,18 @@
+         }
+         if d.poll_i >= d.poll_n {
+             d.poll_i = 0u64
++            let wait = quiet_wait(w, wait_ms)
+             d.poll_n = {
+                 let into: [HostEvent] = std.buf.slice_mut<HostEvent>(mut d.ev, 0u64, 32u64)
+-                sh.poll_window(wait_ms, mut into, mut w, text)
++                sh.poll_window(wait, mut into, mut w, text)
++            }
++            if d.poll_n == 0 && w.next_deadline_ns() is .Some(due) {
++                let now = ui.WindowHost.now_ns()
++                if due <= now {
++                    let into: [HostEvent] = std.buf.slice_mut<HostEvent>(mut d.ev, 0u64, 32u64)
++                    into[0] = HostEvent { kind: EV_TICK, mods: 0, a: 0, b: 0, t_ns: now }
++                    d.poll_n = 1
++                }
+             }
+         }
+         while d.poll_i < d.poll_n {
+@@ -221,6 +242,43 @@
+                 pump = .Draw
+             }
+         }
++    }
++    done = true
++}
++
++/// opah: [[Window.run_with]] whose `on` also gets the window (for images, the title and the clipboard), whose `draw` may keep
++/// the size it draws at in the state, and that sleeps
++/// until the next event while nothing moves and no timer runs.
++@inline
++pub fn Window.run_host<S, Msg: std.Clone + std.Storable>(
++    mut sh: ui.Window,
++    mut w: ui.Scene<Msg>,
++    mut state: S,
++    move start: Msg,
++    draw: |mut S, mut ui.View<Msg>| -> () from { draw },
++    on: |mut ui.Window, mut S, move Msg, mut ui.Cmds<Msg>| -> () from { on },
++) needs { ui.WindowHost } {
++    if !sh.is_open() { return }
++    w.later.push(ui.engine.Later<Msg> { due_ns: 0, msg: move start })
++    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut w, 16)
++    let done = false
++    defer { if !done { drv.abort(mut w) } }
++    loop {
++        match move pump {
++            .Done => break
++            .Draw => {
++                draw(mut state, mut w.draft)
++                let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut w, 1000)
++                drv = move next_d
++                pump = move next_p
++            }
++            .On { msg } => {
++                let sink = dispatch_prepare(mut w)
++                on(mut sh, mut state, move msg, mut sink)
++                dispatch_commit(mut w, move sink)
++                pump = .Draw
++            }
++        }
+     }
+     done = true
+ }

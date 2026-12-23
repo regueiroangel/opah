@@ -1,0 +1,36 @@
+/// opah: what a window needs to draw its own frame, where the desktop draws none (GNOME on Wayland).
+namespace ui
+
+pub extern service WindowFrame {
+    /// Moves (`edge` 0) or resizes the window with the button that is held: 1 top, 2 bottom, 4 left, 8 right, and their sums.
+    fn grab(host: u64, edge: u64) -> u64 = "blood_ui_window_grab"
+    fn frame(host: u64, what: u64) -> u64 = "blood_ui_window_frame"
+    fn place(host: u64, what: u64, x: f32, y: f32, w: f32, h: f32, keep: f32) -> u64 = "blood_ui_window_place"
+}
+
+pub fn Window.grab(sh: ui.Window, edge: u8) needs { ui.WindowFrame } { let _ = ui.WindowFrame.grab(sh.core.host_handle(), edge.to_u64()) }
+
+/// Whether the desktop leaves the frame to the window.
+pub fn Window.is_bare(sh: ui.Window) -> bool needs { ui.WindowFrame } { ui.WindowFrame.frame(sh.core.host_handle(), 0) == 1 }
+
+pub fn Window.minimize(sh: ui.Window) needs { ui.WindowFrame } { let _ = ui.WindowFrame.frame(sh.core.host_handle(), 1) }
+
+/// The size of the screen in points; nothing where a window cannot be placed.
+pub fn Window.screen(sh: ui.Window) -> Option<(f32, f32)> needs { ui.WindowFrame } {
+    let size = ui.WindowFrame.place(sh.core.host_handle(), 0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    if size == 0 { .None } else { .Some(((size >> 32).to_f32(), (size & 0xffffffff).to_f32())) }
+}
+
+/// Makes a hidden panel the dock, over all windows; the lowest `keep` points of the screen stay free of others.
+pub fn Window.be_dock(sh: ui.Window, x: f32, y: f32, w: f32, h: f32, keep: f32) -> bool needs { ui.WindowFrame } { ui.WindowFrame.place(sh.core.host_handle(), 1, x, y, w, h, keep) == 1 }
+
+/// Makes a hidden panel the desktop, under all windows.
+pub fn Window.be_desktop(sh: ui.Window, x: f32, y: f32, w: f32, h: f32) -> bool needs { ui.WindowFrame } { ui.WindowFrame.place(sh.core.host_handle(), 2, x, y, w, h, 0.0) == 1 }
+
+pub fn Window.place(sh: ui.Window, x: f32, y: f32, w: f32, h: f32) -> bool needs { ui.WindowFrame } { ui.WindowFrame.place(sh.core.host_handle(), 3, x, y, w, h, 0.0) == 1 }
+
+/// Asks for the keys, which a dock does not get by a click.
+pub fn Window.take_keys(sh: ui.Window) -> bool needs { ui.WindowFrame } { ui.WindowFrame.place(sh.core.host_handle(), 4, 0.0, 0.0, 0.0, 0.0, 0.0) == 1 }
+
+/// Fills the screen, or goes back.
+pub fn Window.maximize(sh: ui.Window) needs { ui.WindowFrame } { let _ = ui.WindowFrame.frame(sh.core.host_handle(), 2) }

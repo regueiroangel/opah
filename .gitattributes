@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.png binary
+*.metallib binary
+
+# What GitHub counts and folds. It does not know Blood yet; without the first line it would call this a Python project.
+*.py linguist-detectable=false
+*.sh linguist-detectable=false
+*.ps1 linguist-detectable=false
+pkg/** linguist-vendored
+app/word_tables.blood linguist-generated
+app/lines.blood linguist-generated
+core/tables.blood linguist-generated
+pkg/ui-changes.patch -diff
