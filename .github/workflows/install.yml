@@ -1,0 +1,40 @@
+# Runs the two install scripts against the latest published release, on each system.
+name: Install
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Libraries a desktop has
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends libwayland-client0 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libxcb-randr0 libxcb-xkb1 libharfbuzz0b libfontconfig1
+      - run: sh install.sh
+      - run: |
+          test -x "$HOME/.local/bin/opah" || test -x "$HOME/Applications/Opah.app/Contents/MacOS/opah"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - shell: powershell
+        run: Get-Content install.ps1 -Raw | Invoke-Expression
+      - shell: powershell
+        run: |
+          & "$env:LOCALAPPDATA\Programs\Opah\opah-cli.exe" --version

@@ -3,3 +3,4 @@ build/
 .deps/
 __pycache__/
 /missing.txt
+dist/

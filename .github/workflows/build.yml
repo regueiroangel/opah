@@ -106,6 +106,22 @@ jobs:
         shell: pwsh
       - run: tools/windows/try.ps1 program/opah/opah-cli.exe
         shell: pwsh
+      - name: Build, install and run the installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $setup = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe -OutFile $setup
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/DIR=$env:RUNNER_TEMP\InnoSetup" -Wait
+          $version = (Select-String -Path package.blood -Pattern '^\s*version: "(.*)"').Matches[0].Groups[1].Value
+          & "$env:RUNNER_TEMP\InnoSetup\ISCC.exe" "/DMyAppVersion=$version" tools\windows\opah.iss
+          Start-Process dist\opah-windows-x86_64-setup.exe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          & "$env:LOCALAPPDATA\Programs\Opah\opah-cli.exe" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opah-windows-x86_64-setup
+          path: dist/opah-windows-x86_64-setup.exe
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

@@ -59,13 +59,23 @@ What each of them lacks, and what rustyfiles does that Opah does not, is in [doc
 
 ## Install
 
-### Download a release
+**Windows** (x86_64): download [opah-windows-x86_64-setup.exe](https://github.com/regueiroangel/opah/releases/latest/download/opah-windows-x86_64-setup.exe) and open it, or paste this into PowerShell:
 
-Prebuilt binaries for Linux, Windows and macOS are on the [Releases](https://github.com/regueiroangel/opah/releases/latest) page, with `SHA256SUMS.txt`:
+```powershell
+irm https://raw.githubusercontent.com/regueiroangel/opah/main/install.ps1 | iex
+```
 
-- **Linux (x86_64):** unpack `opah-linux-x86_64.tar.gz` and run `opah/bin/opah` (or copy the tree under `~/.local`). Needs a Vulkan driver and Wayland/X11 + FreeType/HarfBuzz/Fontconfig libraries.
-- **Windows (x86_64):** unpack `opah-windows-x86_64.zip` and run `opah.exe` (window, Direct3D 12) or `opah-cli.exe` (command line). No extra DLLs are needed.
-- **macOS (arm64):** unpack `opah-macos-arm64.tar.gz` and run `./opah` (Metal). The binary is unsigned; if Gatekeeper blocks it, allow it in System Settings or remove the quarantine attribute (`xattr -d com.apple.quarantine opah`).
+**Linux** (x86_64) and **macOS** (Apple silicon): paste this into a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/regueiroangel/opah/main/install.sh | sh
+```
+
+On Linux it goes into `~/.local` and into the applications menu; it needs a Vulkan driver and the Wayland or X11, FreeType, HarfBuzz and Fontconfig libraries that a desktop has. On macOS it makes `Opah.app` in the Applications folder of your home.
+
+The files themselves are on the [Releases](https://github.com/regueiroangel/opah/releases/latest) page, with `SHA256SUMS.txt`. The programs are not signed, so Windows SmartScreen may ask you to confirm the first run of the installer.
+
+To uninstall: **Settings → Apps → Installed apps** on Windows; on Linux remove `~/.local/lib/opah`, `~/.local/bin/opah` and `~/.local/share/applications/opah.desktop`; on macOS delete `Opah.app`.
 
 ### Build from source
 

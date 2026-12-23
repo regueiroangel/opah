@@ -12,6 +12,11 @@ The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), th
 - The back and forward buttons of the mouse now go back and forward.
 - On macOS, releasing one of those buttons no longer counts as releasing the middle button.
 
+### Added
+
+- A Windows installer, and one-line install scripts for Linux, macOS and Windows.
+- `opah.codecs`: the archive decoders as a Blood library of their own.
+
 ## [0.1.0] - 2026-12-23
 
 The first version: rustyfiles, as of its commit 5af6b4a9, written again in Blood.
