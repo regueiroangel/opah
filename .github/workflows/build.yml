@@ -79,7 +79,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Tools
         run: |
-          dnf -qy install git clang lld curl tar gzip zip findutils diffutils ucrt64-headers ucrt64-crt ucrt64-winpthreads-static mingw64-gcc
+          dnf install -y --setopt=install_weak_deps=False --setopt=tsflags=nodocs git clang lld curl tar gzip zip findutils diffutils ucrt64-headers ucrt64-crt ucrt64-winpthreads-static mingw64-gcc
           curl -fsSL "$BLOOD_INSTALL" | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: tools/fetch.sh --packages
@@ -109,7 +109,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, windows-try]
+    needs: [linux, macos, windows, windows-try]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
