@@ -1,0 +1,28 @@
+/// Why an archive could not be read.
+namespace opah.codecs
+
+pub enum ArchiveFault {
+    Unreadable { code: i32 }
+    /// Damaged, encrypted, or of a kind this program does not know.
+    NotRead
+    /// It names a path outside the folder.
+    Outside
+    TooLarge
+    /// It needs a password, and got none.
+    Locked
+    WrongPassword
+    /// The receiver of the unpacked bytes wanted no more. Whoever sees this one knows the reason.
+    Stopped
+}
+
+pub fn ArchiveFault.text(f: ArchiveFault) -> str {
+    match f {
+        .Unreadable { code } => std.os.Errno.message(std.os.Errno { code })
+        .NotRead => "The archive is damaged or of an unknown kind"
+        .Locked => "The archive needs a password"
+        .WrongPassword => "The password is wrong"
+        .Stopped => "Stopped"
+        .Outside => "The archive names a path outside its folder"
+        .TooLarge => "The archive is too large"
+    }
+}

@@ -1,5 +1,5 @@
 /// BZip2, for 7z, zip and tar.bz2.
-namespace opah
+namespace opah.codecs
 
 /// Unpacks one or more streams that follow each other. Returns how many bytes of `src` they took.
 @overflow(wrap)

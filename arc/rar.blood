@@ -28,7 +28,7 @@ pub struct RarArchive { items: Vec<ArchiveItem>, members: Vec<RarMember>, is_5: 
 fn is_rar(b: [u8]) -> bool { b.len >= 8 && std.bytes.load_u32_be(b, 0) == 0x52617221 && b[4] == 26 && b[5] == 7 && (b[6] == 0 || b[6] == 1 && b[7] == 0) }
 
 /// `data` holds all the volumes one after the other, and `starts` tells where each begins.
-pub fn read_rar(data: [u8], starts: [u64], password: str) -> RarArchive fails { ArchiveFault } {
+pub fn read_rar(data: [u8], starts: [u64], password: str) -> RarArchive fails { opah.codecs.ArchiveFault } {
     let a = RarArchive { items: [], members: [], is_5: false, is_solid: false }
     for i in 0..starts.len {
         let end = if i + 1 < starts.len { starts[i + 1] } else { data.len }
@@ -37,25 +37,25 @@ pub fn read_rar(data: [u8], starts: [u64], password: str) -> RarArchive fails { 
             // (a program that unpacks itself has the archive behind it)
             let most = std.num.min<u64>(end, at + 1048576)
             while at + 8 <= most && !is_rar(data[at..at + 8]) { at += 1 }
-            if at + 8 > most { fail ArchiveFault.NotRead }
+            if at + 8 > most { fail opah.codecs.ArchiveFault.NotRead }
             a.is_5 = data[at + 6] == 1
         }
-        if at + 8 > end { fail ArchiveFault.NotRead }
+        if at + 8 > end { fail opah.codecs.ArchiveFault.NotRead }
         if a.is_5 { a.read_volume5(data[0..end], at + 8, password)? } else { a.read_volume4(data[0..end], at + 7, password)? }
     }
     a
 }
 
 /// A number, seven bits in each byte, the lowest first.
-fn SevenReader.leb(mut r: SevenReader) -> u64 fails { ArchiveFault } {
+fn SevenReader.leb(mut r: SevenReader) -> u64 fails { opah.codecs.ArchiveFault } {
     let v: u64 = 0
     for i in 0..10 {
         let b = r.byte()?.to_u64()
-        if i == 9 && b > 1 { fail ArchiveFault.NotRead }
+        if i == 9 && b > 1 { fail opah.codecs.ArchiveFault.NotRead }
         v |= (b & 127) << (i * 7)
         if b < 128 { return v }
     }
-    fail ArchiveFault.NotRead
+    fail opah.codecs.ArchiveFault.NotRead
 }
 
 fn sixteen(b: [u8]) -> [u8; 16] requires b.len == 16 {
@@ -67,8 +67,8 @@ fn sixteen(b: [u8]) -> [u8; 16] requires b.len == 16 {
 struct Rar5Keys { key: [u8; 32], sums: [u8; 32], check: [u8; 8] }
 
 /// PBKDF2, with two more stops for the key of the checksums and for the check of the password.
-fn rar5_keys(password: str, salt: [u8; 16], log: u64) -> Rar5Keys fails { ArchiveFault } {
-    if log > 24 { fail ArchiveFault.NotRead }
+fn rar5_keys(password: str, salt: [u8; 16], log: u64) -> Rar5Keys fails { opah.codecs.ArchiveFault } {
+    if log > 24 { fail opah.codecs.ArchiveFault.NotRead }
     let word: [u8] = password
     let mac = std.crypto.HmacSha256.new(word[0..std.num.min<u64>(word.len, 127)])
     let h = mac.fork()
@@ -100,9 +100,9 @@ fn Rar5Keys.fits(k: Rar5Keys, want: [u8; 12]) -> bool {
     want[0..8] == k.check
 }
 
-fn RarArchive.read_volume5(mut a: RarArchive, data: [u8], from: u64, password: str) fails { ArchiveFault } {
+fn RarArchive.read_volume5(mut a: RarArchive, data: [u8], from: u64, password: str) fails { opah.codecs.ArchiveFault } {
     let at = from
-    let key: Option<AesKey> = .None
+    let key: Option<opah.codecs.AesKey> = .None
     loop {
         if at + 7 > data.len { return }
         let head: Vec<u8> = []
@@ -113,24 +113,24 @@ fn RarArchive.read_volume5(mut a: RarArchive, data: [u8], from: u64, password: s
             // (the first block tells how long the header is)
             head.push_bytes(data[at..at + 16])
             let b: [u8] = head.view_of_mut()
-            unlock_chain(k, iv, mut b)
+            opah.codecs.unlock_chain(k, iv, mut b)
             let r = SevenReader { data: head.clone(), at: 4 }
             let size = r.leb()?
             let whole = (r.at + size + 15) / 16 * 16
-            if size > 2097152 || whole > data.len - at { fail ArchiveFault.WrongPassword }
+            if size > 2097152 || whole > data.len - at { fail opah.codecs.ArchiveFault.WrongPassword }
             head = data[at..at + whole].to_vec()
             let c: [u8] = head.view_of_mut()
-            unlock_chain(k, iv, mut c)
+            opah.codecs.unlock_chain(k, iv, mut c)
             at += whole
             head.truncate(r.at + size)
-            if std.hash.crc32(head.view_of()[4..head.len()]) != std.bytes.load_u32_le(head.view_of(), 0) { fail ArchiveFault.WrongPassword }
+            if std.hash.crc32(head.view_of()[4..head.len()]) != std.bytes.load_u32_le(head.view_of(), 0) { fail opah.codecs.ArchiveFault.WrongPassword }
         } else {
             let r = SevenReader { data: data[at..std.num.min<u64>(at + 16, data.len)].to_vec(), at: 4 }
             let size = r.leb()?
-            if size > 2097152 || r.at + size > data.len - at { fail ArchiveFault.NotRead }
+            if size > 2097152 || r.at + size > data.len - at { fail opah.codecs.ArchiveFault.NotRead }
             head = data[at..at + r.at + size].to_vec()
             at += head.len()
-            if std.hash.crc32(head.view_of()[4..head.len()]) != std.bytes.load_u32_le(head.view_of(), 0) { fail ArchiveFault.NotRead }
+            if std.hash.crc32(head.view_of()[4..head.len()]) != std.bytes.load_u32_le(head.view_of(), 0) { fail opah.codecs.ArchiveFault.NotRead }
         }
         let r = SevenReader { data: head, at: 4 }
         let _ = r.leb()?
@@ -139,7 +139,7 @@ fn RarArchive.read_volume5(mut a: RarArchive, data: [u8], from: u64, password: s
         let extra = if flags & 1 != 0 { r.leb()? } else { 0 }
         let size = if flags & 2 != 0 { r.leb()? } else { 0 }
         let end = r.data.len()
-        if extra > end - r.at { fail ArchiveFault.NotRead }
+        if extra > end - r.at { fail opah.codecs.ArchiveFault.NotRead }
         match kind {
             1 => {
                 let f = r.leb()?
@@ -151,15 +151,15 @@ fn RarArchive.read_volume5(mut a: RarArchive, data: [u8], from: u64, password: s
                 let f = r.leb()?
                 let rounds = r.byte()?.to_u64()
                 let salt = sixteen(r.bytes(16)?.view_of())
-                if password == "" { fail ArchiveFault.Locked }
+                if password == "" { fail opah.codecs.ArchiveFault.Locked }
                 let keys = rar5_keys(password, salt, rounds)?
                 if f & 1 != 0 {
                     let want: [u8; 12] = [0; 12]
                     let got = r.bytes(12)?
                     for i in 0..12 { want[i] = got[i] }
-                    if !keys.fits(want) { fail ArchiveFault.WrongPassword }
+                    if !keys.fits(want) { fail opah.codecs.ArchiveFault.WrongPassword }
                 }
-                key = .Some(AesKey.new(keys.key))
+                key = .Some(opah.codecs.AesKey.new(keys.key))
             }
             5 => return
             _ => {}
@@ -172,7 +172,7 @@ fn RarArchive.read_volume5(mut a: RarArchive, data: [u8], from: u64, password: s
     }
 }
 
-fn RarArchive.read_file5(mut a: RarArchive, mut r: SevenReader, extra_at: u64, at: u64, size: u64, flags: u64) fails { ArchiveFault } {
+fn RarArchive.read_file5(mut a: RarArchive, mut r: SevenReader, extra_at: u64, at: u64, size: u64, flags: u64) fails { opah.codecs.ArchiveFault } {
     let f = r.leb()?
     let unpacked = r.leb()?
     let marks = r.leb()?
@@ -252,7 +252,7 @@ fn RarArchive.add(mut a: RarArchive, move i: ArchiveItem, move m: RarMember, par
     a.items.push(i)
 }
 
-fn RarArchive.read_volume4(mut a: RarArchive, data: [u8], from: u64, password: str) fails { ArchiveFault } {
+fn RarArchive.read_volume4(mut a: RarArchive, data: [u8], from: u64, password: str) fails { opah.codecs.ArchiveFault } {
     let at = from
     let locked = false
     loop {
@@ -261,39 +261,39 @@ fn RarArchive.read_volume4(mut a: RarArchive, data: [u8], from: u64, password: s
         if locked {
             if at + 24 > data.len { return }
             let k = rar3_key(password, data[at..at + 8])
-            let key = AesKey.new(k.key)
+            let key = opah.codecs.AesKey.new(k.key)
             at += 8
             head.push_bytes(data[at..at + 16])
             let b: [u8] = head.view_of_mut()
-            unlock_chain(key, k.iv, mut b)
+            opah.codecs.unlock_chain(key, k.iv, mut b)
             let size = std.bytes.load_u16_le(head.view_of(), 5).to_u64()
             let whole = (size + 15) / 16 * 16
-            if size < 7 || whole > data.len - at { fail ArchiveFault.WrongPassword }
+            if size < 7 || whole > data.len - at { fail opah.codecs.ArchiveFault.WrongPassword }
             head = data[at..at + whole].to_vec()
             let c: [u8] = head.view_of_mut()
-            unlock_chain(key, k.iv, mut c)
+            opah.codecs.unlock_chain(key, k.iv, mut c)
             at += whole
             head.truncate(size)
         } else {
             let size = std.bytes.load_u16_le(data, at + 5).to_u64()
-            if size < 7 || size > data.len - at { fail ArchiveFault.NotRead }
+            if size < 7 || size > data.len - at { fail opah.codecs.ArchiveFault.NotRead }
             head = data[at..at + size].to_vec()
             at += size
         }
         let h: [u8] = head.view_of()
         let kind = h[2]
-        if (std.hash.crc32(h[2..h.len]) & 0xffff) != std.bytes.load_u16_le(h, 0).to_u32() && kind != 0x7b { fail if locked { ArchiveFault.WrongPassword } else { ArchiveFault.NotRead } }
+        if (std.hash.crc32(h[2..h.len]) & 0xffff) != std.bytes.load_u16_le(h, 0).to_u32() && kind != 0x7b { fail if locked { opah.codecs.ArchiveFault.WrongPassword } else { opah.codecs.ArchiveFault.NotRead } }
         let flags = std.bytes.load_u16_le(h, 3).to_u64()
         let size: u64 = 0
         if flags & 0x8000 != 0 || kind == 0x74 || kind == 0x7a {
-            if h.len < 11 { fail ArchiveFault.NotRead }
+            if h.len < 11 { fail opah.codecs.ArchiveFault.NotRead }
             size = std.bytes.load_u32_le(h, 7).to_u64()
         }
         match kind {
             0x73 => {
                 if flags & 8 != 0 { a.is_solid = true }
                 if flags & 0x80 != 0 {
-                    if password == "" { fail ArchiveFault.Locked }
+                    if password == "" { fail opah.codecs.ArchiveFault.Locked }
                     locked = true
                 }
             }
@@ -307,8 +307,8 @@ fn RarArchive.read_volume4(mut a: RarArchive, data: [u8], from: u64, password: s
 }
 
 /// Returns how much packed data follows, which is more than the plain header can tell for a big file.
-fn RarArchive.read_file4(mut a: RarArchive, h: [u8], at: u64, low: u64, flags: u64) -> u64 fails { ArchiveFault } {
-    if h.len < 32 { fail ArchiveFault.NotRead }
+fn RarArchive.read_file4(mut a: RarArchive, h: [u8], at: u64, low: u64, flags: u64) -> u64 fails { opah.codecs.ArchiveFault } {
+    if h.len < 32 { fail opah.codecs.ArchiveFault.NotRead }
     let packed = low
     let size = std.bytes.load_u32_le(h, 11).to_u64()
     let os = h[15]
@@ -319,17 +319,17 @@ fn RarArchive.read_file4(mut a: RarArchive, h: [u8], at: u64, low: u64, flags: u
     let marks = std.bytes.load_u32_le(h, 28)
     let p: u64 = 32
     if flags & 0x100 != 0 {
-        if h.len < 40 { fail ArchiveFault.NotRead }
+        if h.len < 40 { fail opah.codecs.ArchiveFault.NotRead }
         packed |= std.bytes.load_u32_le(h, 32).to_u64() << 32
         size |= std.bytes.load_u32_le(h, 36).to_u64() << 32
         p = 40
     }
-    if p + n > h.len { fail ArchiveFault.NotRead }
+    if p + n > h.len { fail opah.codecs.ArchiveFault.NotRead }
     let i = ArchiveItem.new(rar4_name(h[p..p + n], flags & 0x200 != 0))
     p += n
     let salt: [u8; 8] = [0; 8]
     if flags & 0x400 != 0 {
-        if p + 8 > h.len { fail ArchiveFault.NotRead }
+        if p + 8 > h.len { fail opah.codecs.ArchiveFault.NotRead }
         for k in 0..8 { salt[k] = h[p + k] }
     }
     i.is_folder = flags & 0xe0 == 0xe0 || version < 20 && os <= 2 && marks & 0x10 != 0
@@ -461,21 +461,21 @@ fn rewrite_block(mut raw: Vec<u8>, at: u64) {
 }
 
 /// The packed bytes of an item: as they lie there, or put together and unlocked in `kept`.
-fn RarArchive.unlock(a: RarArchive, data: [u8], i: u64, password: str, mut kept: Vec<u8>) -> bool fails { ArchiveFault } {
+fn RarArchive.unlock(a: RarArchive, data: [u8], i: u64, password: str, mut kept: Vec<u8>) -> bool fails { opah.codecs.ArchiveFault } {
     let m: view RarMember = a.members[i]
     kept.clear()
     if m.parts.len() == 1 && !a.items[i].needs_password { return false }
     for p in m.parts {
-        if p.at > data.len || p.size > data.len - p.at { fail ArchiveFault.NotRead }
+        if p.at > data.len || p.size > data.len - p.at { fail opah.codecs.ArchiveFault.NotRead }
         kept.push_bytes(data[p.at..p.at + p.size])
     }
     if !a.items[i].needs_password { return true }
-    if password == "" { fail ArchiveFault.Locked }
+    if password == "" { fail opah.codecs.ArchiveFault.Locked }
     if m.lock is .Some(l) {
         let keys = rar5_keys(password, l.salt, l.rounds)?
-        if l.check is .Some(c) { if !keys.fits(c) { fail ArchiveFault.WrongPassword } }
+        if l.check is .Some(c) { if !keys.fits(c) { fail opah.codecs.ArchiveFault.WrongPassword } }
         let b: [u8] = kept.view_of_mut()
-        unlock_chain(AesKey.new(keys.key), l.iv, mut b)
+        opah.codecs.unlock_chain(opah.codecs.AesKey.new(keys.key), l.iv, mut b)
         return true
     }
     // (a chain goes on through the volumes as long as they have one salt)
@@ -491,14 +491,14 @@ fn RarArchive.unlock(a: RarArchive, data: [u8], i: u64, password: str, mut kept:
         }
         let key = rar3_key(password, salt)
         let b: [u8] = kept.slice_mut(at, at + len)
-        unlock_chain(AesKey.new(key.key), key.iv, mut b)
+        opah.codecs.unlock_chain(opah.codecs.AesKey.new(key.key), key.iv, mut b)
         at += len
     }
     true
 }
 
 /// Unpacks the items that are wanted. In a solid archive the ones before them have to be unpacked too, to no avail.
-fn unpack_rar(data: [u8], a: RarArchive, wanted: [bool], password: str, mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
+fn unpack_rar(data: [u8], a: RarArchive, wanted: [bool], password: str, mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { opah.codecs.ArchiveFault } {
     let n = a.items.len()
     let needed: Vec<bool> = Vec.filled(n, false)
     let later = false
@@ -516,10 +516,10 @@ fn unpack_rar(data: [u8], a: RarArchive, wanted: [bool], password: str, mut u: U
             dict = std.num.max<u64>(dict, m.dict)
         }
     }
-    if std.num.min<u64>(dict, total) > MOST_DICTIONARY { fail ArchiveFault.TooLarge }
-    let w = Window.new(dict, RAR5_MOST_FILTER, total)
-    let five = Rar5.new()
-    let three = Rar3.new()
+    if std.num.min<u64>(dict, total) > opah.codecs.MOST_DICTIONARY { fail opah.codecs.ArchiveFault.TooLarge }
+    let w = opah.codecs.Window.new(dict, opah.codecs.RAR5_MOST_FILTER, total)
+    let five = opah.codecs.Rar5.new()
+    let three = opah.codecs.Rar3.new()
     let kept: Vec<u8> = []
     for i in 0..n {
         let it: view ArchiveItem = a.items[i]
@@ -532,10 +532,10 @@ fn unpack_rar(data: [u8], a: RarArchive, wanted: [bool], password: str, mut u: U
             continue
         }
         if !wanted[i] && !needed[i] { continue }
-        if m.is_cut { fail ArchiveFault.NotRead }
+        if m.is_cut { fail opah.codecs.ArchiveFault.NotRead }
         let is_kept = a.unlock(data, i, password, mut kept)?
         let part = m.parts[0]
-        if !is_kept && (part.at > data.len || part.size > data.len - part.at) { fail ArchiveFault.NotRead }
+        if !is_kept && (part.at > data.len || part.size > data.len - part.at) { fail opah.codecs.ArchiveFault.NotRead }
         let src = if is_kept { kept.view_of() } else { data[part.at..part.at + part.size] }
         if wanted[i] {
             if !u.start(it, progress) { fail u.fault_of(.Stopped) }
@@ -543,13 +543,13 @@ fn unpack_rar(data: [u8], a: RarArchive, wanted: [bool], password: str, mut u: U
         }
         try {
             if m.method == 0 {
-                if src.len < it.size { fail ArchiveFault.NotRead }
+                if src.len < it.size { fail opah.codecs.ArchiveFault.NotRead }
                 feed_in_parts(src[0..it.size], { x => u.write(x, progress) })?
             } else if a.is_5 {
-                if m.version > 1 { fail ArchiveFault.NotRead }
+                if m.version > 1 { fail opah.codecs.ArchiveFault.NotRead }
                 five.unpack(src, it.size, m.newer, m.solid, mut w, { x => !wanted[i] || u.write(x, progress) })?
             } else {
-                if m.version < 29 { fail ArchiveFault.NotRead }
+                if m.version < 29 { fail opah.codecs.ArchiveFault.NotRead }
                 let more = false
                 for k in i + 1..n {
                     if a.items[k].is_folder || a.members[k].method == 0 { continue }
@@ -558,11 +558,11 @@ fn unpack_rar(data: [u8], a: RarArchive, wanted: [bool], password: str, mut u: U
                 }
                 three.unpack(src, it.size, m.solid, more, mut w, { x => !wanted[i] || u.write(x, progress) })?
             }
-            if wanted[i] && !u.finish(progress) { fail ArchiveFault.Stopped }
+            if wanted[i] && !u.finish(progress) { fail opah.codecs.ArchiveFault.Stopped }
         } catch {
             e => {
                 let real = u.fault_of(e)
-                fail if it.needs_password && real is .NotRead { ArchiveFault.WrongPassword } else { real }
+                fail if it.needs_password && real is .NotRead { opah.codecs.ArchiveFault.WrongPassword } else { real }
             }
         }
     }

@@ -1,6 +1,6 @@
 /// The filters 7z puts before a compressor so that programs pack better: they turn the distances in calls and jumps into addresses.
 /// Here is the way back.
-namespace opah
+namespace opah.codecs
 
 @derive(Copy, Eq)
 pub enum BranchKind { X86, Arm, Thumb, Arm64, Ppc, Sparc, Delta { step: u64 } }

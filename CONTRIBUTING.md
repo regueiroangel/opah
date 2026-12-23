@@ -31,7 +31,7 @@ Some habits of this code:
 - **It is all Blood**, but for the hosts of `pkg/ui` in C and Objective-C, the build scripts, and the Python that writes tables. No other
   language comes in without a good reason.
 - **Files come first.** Nothing is replaced without the user having said so. What is written gets its real name last. A failure is shown, never
-  swallowed. If you touch `fs/` or `arc/`, add a check to `tools/check_files.sh` that fails without your change.
+  swallowed. If you touch `fs/`, `arc/` or `codecs/`, add a check to `tools/check_files.sh` that fails without your change.
 - **The window never waits.** What may take longer than a frame is a job in `app/jobs.blood`.
 - **Another program may be missing.** Everything in `media/tools.blood` can fail, and then only its feature is gone.
 - **Texts** go through `tr("…")`, in plain English.

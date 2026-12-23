@@ -7,7 +7,8 @@ map.
 |---|---|
 | `core/` | Names, their order, filters, renaming, formats. It touches no disk, so most unit tests are here. |
 | `fs/` | Reading and walking folders, copying, removing, the trash, tags, search, duplicates, comparison. |
-| `arc/` | The formats of archives: zip, 7z, RAR, ISO and their compressors. Tar and xz come from Blood's own packages. |
+| `arc/` | The formats of archives: zip, 7z, RAR and ISO. Tar and xz come from Blood's own packages. |
+| `codecs/` | Their compressors, filters and AES: a package of its own (`opah.codecs`), with no access to the system, that other programs can add. |
 | `net/` | SFTP, and the network places of the desktop. |
 | `media/` | Previews, thumbnails, playing, converters, sums. |
 | `os/` | The system calls that Blood's standard library lacks. |

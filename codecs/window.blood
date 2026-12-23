@@ -1,5 +1,5 @@
 /// What the unpackers of archives share: the window they write to and copy from, and how they hand over what is ready.
-namespace opah
+namespace opah.codecs
 
 /// The longest run a decoder writes between two looks at the room that is left.
 const WINDOW_SLACK: u64 = 4400
@@ -234,3 +234,6 @@ fn HighCodes.next_long(t: HighCodes, mut b: HighBits) -> u64 {
     }
     NO_SYMBOL
 }
+
+/// The largest dictionary that is set aside for an archive that asks for it.
+pub const MOST_DICTIONARY: u64 = 1610612736
