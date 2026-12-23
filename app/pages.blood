@@ -172,7 +172,7 @@ fn draw_settings(a: App, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
     } }
 }
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// All languages, by the names they have for themselves.
 fn draw_languages(a: App, l: Look, w: f32, mut v: ui.View<Msg>) needs { Words } {

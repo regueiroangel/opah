@@ -19,7 +19,7 @@ body:
     attributes:
       label: Version
       description: What `opah --version` prints, or the commit you built
-      placeholder: opah 0.1.0
+      placeholder: opah 0.1.1
     validations:
       required: true
   - type: input
