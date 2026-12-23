@@ -10,7 +10,7 @@ pub struct IsoArchive {
     runs: Vec<Vec<(u64, u64)>>
 }
 
-pub fn read_iso(data: [u8]) -> IsoArchive fails { ArchiveFault } {
+pub fn read_iso(data: [u8]) -> IsoArchive fails { opah.codecs.ArchiveFault } {
     let a = IsoArchive { items: [], runs: [] }
     let main: Option<u64> = .None
     let wide: Option<u64> = .None
@@ -38,7 +38,7 @@ pub fn read_iso(data: [u8]) -> IsoArchive fails { ArchiveFault } {
         a.items.clear()
         a.runs.clear()
     }
-    let Some(at) = main else { fail ArchiveFault.NotRead }
+    let Some(at) = main else { fail opah.codecs.ArchiveFault.NotRead }
     // Rock Ridge keeps everything Unix knows of a file, so it goes before Joliet, which only has the names.
     let rock = has_rock_ridge(data, at)
     let from = if !rock.0 && wide is .Some(w) { w } else { at }
@@ -62,11 +62,11 @@ fn has_rock_ridge(data: [u8], descriptor: u64) -> (bool, u64) {
 fn iso_time(b: [u8]) -> Option<i64> {
     if b.len < 7 || b[1] < 1 || b[1] > 12 || b[2] < 1 { return .None }
     let day = std.time.days_from_civil(std.time.Date { year: 1900 + b[0].to_i32(), month: std.time.Month(b[1]), day: std.time.Day(1) }) + b[2].to_i64() - 1
-    .Some(day * 86400 + b[3].to_i64() * 3600 + b[4].to_i64() * 60 + b[5].to_i64() - signed_byte(b[6]).to_i64() * 900)
+    .Some(day * 86400 + b[3].to_i64() * 3600 + b[4].to_i64() * 60 + b[5].to_i64() - opah.codecs.signed_byte(b[6]).to_i64() * 900)
 }
 
-fn IsoArchive.read_folder(mut a: IsoArchive, data: [u8], from: u64, size: u64, path: str, is_wide: bool, rock: (bool, u64), mut seen: std.Map<u64, bool>, depth: u64) fails { ArchiveFault } {
-    if from > data.len || size > data.len - from || depth > 64 || seen.contains(from) || a.items.len() > 4000000 { fail ArchiveFault.NotRead }
+fn IsoArchive.read_folder(mut a: IsoArchive, data: [u8], from: u64, size: u64, path: str, is_wide: bool, rock: (bool, u64), mut seen: std.Map<u64, bool>, depth: u64) fails { opah.codecs.ArchiveFault } {
+    if from > data.len || size > data.len - from || depth > 64 || seen.contains(from) || a.items.len() > 4000000 { fail opah.codecs.ArchiveFault.NotRead }
     seen.insert(from, true)
     let at = from
     let end = from + size
@@ -78,14 +78,14 @@ fn IsoArchive.read_folder(mut a: IsoArchive, data: [u8], from: u64, size: u64, p
             at = (at / SECTOR + 1) * SECTOR
             continue
         }
-        if len < 34 || at + len > end { fail ArchiveFault.NotRead }
+        if len < 34 || at + len > end { fail opah.codecs.ArchiveFault.NotRead }
         number += 1
         let r = data[at..at + len]
         at += len
         // (the first two are the folder itself and the one above)
         if number <= 2 { continue }
         let name_len = r[32].to_u64()
-        if 33 + name_len > len { fail ArchiveFault.NotRead }
+        if 33 + name_len > len { fail opah.codecs.ArchiveFault.NotRead }
         let raw = r[33..33 + name_len]
         let i = ArchiveItem.new("")
         let name = if is_wide { joliet_name(raw) } else { iso_name(raw) }
@@ -107,7 +107,7 @@ fn IsoArchive.read_folder(mut a: IsoArchive, data: [u8], from: u64, size: u64, p
         if moved is .Some(sector) {
             // (a folder too deep for ISO 9660 lies elsewhere)
             let p = sector * SECTOR
-            if p + 34 > data.len { fail ArchiveFault.NotRead }
+            if p + 34 > data.len { fail opah.codecs.ArchiveFault.NotRead }
             i.is_folder = true
             let sub = i.path.clone()
             a.items.push(i)
@@ -122,7 +122,7 @@ fn IsoArchive.read_folder(mut a: IsoArchive, data: [u8], from: u64, size: u64, p
             a.read_folder(data, start, count, sub, is_wide, rock, mut seen, depth + 1)?
             continue
         }
-        if start > data.len || count > data.len - start { fail ArchiveFault.NotRead }
+        if start > data.len || count > data.len - start { fail opah.codecs.ArchiveFault.NotRead }
         if goes_on && a.items.len() > 0 {
             let last = a.items.len() - 1
             a.items[last].size += count
@@ -229,16 +229,16 @@ struct Udf { block: u64, starts: Vec<u64> }
 
 fn udf_tag(data: [u8], at: u64) -> u64 { if at + 512 > data.len { 0 } else { std.bytes.load_u16_le(data, at).to_u64() } }
 
-fn Udf.place(u: Udf, data: [u8], part: u64, block: u64, size: u64) -> u64 fails { ArchiveFault } {
-    if part >= u.starts.len() { fail ArchiveFault.NotRead }
+fn Udf.place(u: Udf, data: [u8], part: u64, block: u64, size: u64) -> u64 fails { opah.codecs.ArchiveFault } {
+    if part >= u.starts.len() { fail opah.codecs.ArchiveFault.NotRead }
     let at = u.starts[part] + block * u.block
-    if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+    if at > data.len || size > data.len - at { fail opah.codecs.ArchiveFault.NotRead }
     at
 }
 
-fn IsoArchive.read_udf(mut a: IsoArchive, data: [u8]) fails { ArchiveFault } {
+fn IsoArchive.read_udf(mut a: IsoArchive, data: [u8]) fails { opah.codecs.ArchiveFault } {
     let anchor = 256 * SECTOR
-    if udf_tag(data, anchor) != 2 { fail ArchiveFault.NotRead }
+    if udf_tag(data, anchor) != 2 { fail opah.codecs.ArchiveFault.NotRead }
     let at = std.bytes.load_u32_le(data, anchor + 20).to_u64() * SECTOR
     let end = at + std.bytes.load_u32_le(data, anchor + 16).to_u64()
     let parts: Vec<(u64, u64)> = []
@@ -253,7 +253,7 @@ fn IsoArchive.read_udf(mut a: IsoArchive, data: [u8]) fails { ArchiveFault } {
                 let n = std.bytes.load_u32_le(data, at + 268).to_u64()
                 let m = at + 440
                 for _i in 0..std.num.min<u64>(n, 8) {
-                    if m + 6 > data.len || data[m] != 1 { fail ArchiveFault.NotRead }
+                    if m + 6 > data.len || data[m] != 1 { fail opah.codecs.ArchiveFault.NotRead }
                     let number = std.bytes.load_u16_le(data, m + 4).to_u64()
                     for p in parts { if p.0 == number { u.starts.push(p.1) } }
                     m += data[m + 1].to_u64()
@@ -264,19 +264,19 @@ fn IsoArchive.read_udf(mut a: IsoArchive, data: [u8]) fails { ArchiveFault } {
         }
         at += SECTOR
     }
-    let Some((block, part)) = set else { fail ArchiveFault.NotRead }
+    let Some((block, part)) = set else { fail opah.codecs.ArchiveFault.NotRead }
     let s = u.place(data, part, block, 512)?
-    if udf_tag(data, s) != 256 { fail ArchiveFault.NotRead }
+    if udf_tag(data, s) != 256 { fail opah.codecs.ArchiveFault.NotRead }
     let seen: std.Map<u64, bool> = std.Map.new()
     a.read_udf_folder(data, u, std.bytes.load_u16_le(data, s + 408).to_u64(), std.bytes.load_u32_le(data, s + 404).to_u64(), "", mut seen, 0)?
 }
 
 struct UdfFile { size: u64, runs: Vec<(u64, u64)>, time: Option<i64>, mode: u32, kind: u8 }
 
-fn Udf.file(u: Udf, data: [u8], part: u64, block: u64) -> UdfFile fails { ArchiveFault } {
+fn Udf.file(u: Udf, data: [u8], part: u64, block: u64) -> UdfFile fails { opah.codecs.ArchiveFault } {
     let at = u.place(data, part, block, 216)?
     let tag = udf_tag(data, at)
-    if tag != 261 && tag != 266 { fail ArchiveFault.NotRead }
+    if tag != 261 && tag != 266 { fail opah.codecs.ArchiveFault.NotRead }
     let more: u64 = if tag == 266 { 40 } else { 0 }
     let size = std.bytes.load_u64_le(data, at + 56)
     let t = at + (if tag == 266 { 92 } else { 84 })
@@ -289,7 +289,7 @@ fn Udf.file(u: Udf, data: [u8], part: u64, block: u64) -> UdfFile fails { Archiv
     let len = std.bytes.load_u32_le(data, at + 172 + more).to_u64()
     let p = at + 176 + more + ext
     let how = std.bytes.load_u16_le(data, at + 34) & 7
-    if p > data.len || len > data.len - p { fail ArchiveFault.NotRead }
+    if p > data.len || len > data.len - p { fail opah.codecs.ArchiveFault.NotRead }
     if how == 3 {
         f.runs.push((p, std.num.min<u64>(len, size)))
         return f
@@ -301,13 +301,13 @@ fn Udf.file(u: Udf, data: [u8], part: u64, block: u64) -> UdfFile fails { Archiv
         let word = std.bytes.load_u32_le(data, p + i).to_u64()
         let n = std.num.min<u64>(word & 0x3fffffff, left)
         if n == 0 { break }
-        if word >> 30 == 3 { fail ArchiveFault.NotRead }
+        if word >> 30 == 3 { fail opah.codecs.ArchiveFault.NotRead }
         let to = if how == 0 { part } else { std.bytes.load_u16_le(data, p + i + 8).to_u64() }
         f.runs.push((if word >> 30 == 0 { u.place(data, to, std.bytes.load_u32_le(data, p + i + 4).to_u64(), n)? } else { std.u64.MAX }, n))
         left -= n
         i += step
     }
-    if left > 0 { fail ArchiveFault.NotRead }
+    if left > 0 { fail opah.codecs.ArchiveFault.NotRead }
     f
 }
 
@@ -321,9 +321,9 @@ fn udf_time(b: [u8]) -> Option<i64> {
     .Some(day * 86400 + b[6].to_i64() * 3600 + b[7].to_i64() * 60 + b[8].to_i64() - zone * 60)
 }
 
-fn IsoArchive.read_udf_folder(mut a: IsoArchive, data: [u8], u: Udf, part: u64, block: u64, path: str, mut seen: std.Map<u64, bool>, depth: u64) fails { ArchiveFault } {
+fn IsoArchive.read_udf_folder(mut a: IsoArchive, data: [u8], u: Udf, part: u64, block: u64, path: str, mut seen: std.Map<u64, bool>, depth: u64) fails { opah.codecs.ArchiveFault } {
     let key = (part << 40) | block
-    if depth > 128 || seen.contains(key) || a.items.len() > 4000000 { fail ArchiveFault.NotRead }
+    if depth > 128 || seen.contains(key) || a.items.len() > 4000000 { fail opah.codecs.ArchiveFault.NotRead }
     seen.insert(key, true)
     let f = u.file(data, part, block)?
     let list: Vec<u8> = []
@@ -337,7 +337,7 @@ fn IsoArchive.read_udf_folder(mut a: IsoArchive, data: [u8], u: Udf, part: u64, 
         let to_block = std.bytes.load_u32_le(d, at + 24).to_u64()
         let to_part = std.bytes.load_u16_le(d, at + 28).to_u64()
         let from = at + 38 + std.bytes.load_u16_le(d, at + 36).to_u64()
-        if from + name_len > d.len { fail ArchiveFault.NotRead }
+        if from + name_len > d.len { fail opah.codecs.ArchiveFault.NotRead }
         let raw = d[from..from + name_len]
         at = (from + name_len + 3) & ~3u64
         if marks & 12 != 0 || name_len == 0 { continue }
@@ -377,7 +377,7 @@ fn udf_name(raw: [u8]) -> str {
     text_of(out)
 }
 
-fn unpack_iso(data: [u8], a: IsoArchive, wanted: [bool], mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
+fn unpack_iso(data: [u8], a: IsoArchive, wanted: [bool], mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { opah.codecs.ArchiveFault } {
     let zeros: Vec<u8> = Vec.filled(65536, 0u8)
     for i in 0..a.items.len() {
         if !wanted[i] { continue }

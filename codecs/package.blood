@@ -1,0 +1,6 @@
+/// The decoders of Opah, without a file system: BZip2, Deflate64, LZMA and LZMA2, PPMd, the RAR 3 and 5 codings, the 7z filters and AES.
+Package {
+    name: "opah.codecs"
+    version: "0.1.0"
+    caps: []
+}

@@ -38,7 +38,7 @@ pub struct Unpacker {
     in_memory: bool
     /// At most this many bytes are kept in memory, the rest is let go.
     most: u64
-    fault: Option<ArchiveFault>
+    fault: Option<opah.codecs.ArchiveFault>
     made: std.Map<str, bool>
     /// Somebody made the folders before.
     has_folders: bool
@@ -67,15 +67,15 @@ fn Unpacker.start(mut u: Unpacker, i: ArchiveItem, progress: Progress) -> bool n
     try { u.begin(i, progress)?; true } catch { e => { u.fault = .Some(e); false } }
 }
 
-fn Unpacker.begin(mut u: Unpacker, i: ArchiveItem, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
-    if progress.cancelled() { fail ArchiveFault.Unreadable { code: ECANCELED } }
+fn Unpacker.begin(mut u: Unpacker, i: ArchiveItem, progress: Progress) needs { std.os.Libc } fails { opah.codecs.ArchiveFault } {
+    if progress.cancelled() { fail opah.codecs.ArchiveFault.Unreadable { code: ECANCELED } }
     u.path = i.path.clone()
     u.want_crc = i.crc
     u.sum_key = .None
     u.crc = 0
     u.pending.clear()
     if u.in_memory { return }
-    if !stays_inside(i.path) { fail ArchiveFault.Outside }
+    if !stays_inside(i.path) { fail opah.codecs.ArchiveFault.Outside }
     let to = child_path(u.root, i.path)
     if i.is_folder {
         make_parents(to, mut u.made)?
@@ -83,8 +83,8 @@ fn Unpacker.begin(mut u: Unpacker, i: ArchiveItem, progress: Progress) needs { s
     }
     if !u.has_folders { make_parents(parent_of(to), mut u.made)? }
     if i.same_as != "" {
-        if !stays_inside(i.same_as) { fail ArchiveFault.Outside }
-        try { std.os.link(text_of(child_path(u.root, i.same_as)), text_of(to))? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+        if !stays_inside(i.same_as) { fail opah.codecs.ArchiveFault.Outside }
+        try { std.os.link(text_of(child_path(u.root, i.same_as)), text_of(to))? } catch { std.os.Errno { code } => fail opah.codecs.ArchiveFault.Unreadable { code } }
         return
     }
     u.is_link = i.is_link()
@@ -148,7 +148,7 @@ fn Unpacker.finish(mut u: Unpacker, progress: Progress) -> bool needs { std.os.L
 }
 
 /// Writes what there is of the open file.
-fn Unpacker.flush(mut u: Unpacker) needs { std.os.Libc } fails { ArchiveFault } {
+fn Unpacker.flush(mut u: Unpacker) needs { std.os.Libc } fails { opah.codecs.ArchiveFault } {
     if u.to.is_empty() || u.pending.is_empty() && !u.is_new { return }
     let how = if u.is_new { std.os.O_CREAT | std.os.O_EXCL } else { std.os.O_APPEND }
     try {
@@ -160,7 +160,7 @@ fn Unpacker.flush(mut u: Unpacker) needs { std.os.Libc } fails { ArchiveFault } 
         // (after every write, as each one moves the time)
         set_file_time(fd.borrow().raw_fd(), u.time)
     } catch {
-        std.os.Errno { code } => fail ArchiveFault.Unreadable { code }
+        std.os.Errno { code } => fail opah.codecs.ArchiveFault.Unreadable { code }
     }
     u.is_new = false
     u.pending.clear()
@@ -168,7 +168,7 @@ fn Unpacker.flush(mut u: Unpacker) needs { std.os.Libc } fails { ArchiveFault } 
 
 /// The end of the archive: `e` is what the decoder reported, if it did. The writer knows better what went wrong when it was the one
 /// that stopped.
-fn Unpacker.fault_of(u: Unpacker, e: ArchiveFault) -> ArchiveFault { if u.fault is .Some(f) { f.clone() } else { e.clone() } }
+fn Unpacker.fault_of(u: Unpacker, e: opah.codecs.ArchiveFault) -> opah.codecs.ArchiveFault { if u.fault is .Some(f) { f.clone() } else { e.clone() } }
 
 /// A run of items that lie one after the other in one stream of unpacked bytes. It cuts the stream into the items.
 struct Cutter { items: Vec<u64>, next: u64, left: u64, place: u64, open: bool }

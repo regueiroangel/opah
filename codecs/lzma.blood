@@ -1,5 +1,5 @@
 /// LZMA and LZMA2, as 7z archives hold them.
-namespace opah
+namespace opah.codecs
 
 const LZMA_IS_MATCH: u64 = 0
 const LZMA_IS_REP: u64 = 192

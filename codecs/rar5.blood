@@ -1,5 +1,5 @@
 /// The compression of RAR 5 and 7. After rarchive (MIT, Copyright (c) 2026 Özer Güzel).
-namespace opah
+namespace opah.codecs
 
 const RAR5_MAIN: u64 = 306
 const RAR5_LENGTHS: u64 = 44

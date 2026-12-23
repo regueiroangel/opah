@@ -1,6 +1,6 @@
 /// AES as the archives use it: chains of blocks (CBC) and, for zip, a counter. Tables do the work, so an eye on the processor's cache
 /// could learn about a key; the keys here open files on the user's own disk.
-namespace opah
+namespace opah.codecs
 
 const AES_BOX: [u8; 256] = aes_box(false)
 const AES_BACK: [u8; 256] = aes_box(true)

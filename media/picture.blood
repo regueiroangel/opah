@@ -206,8 +206,8 @@ fn office_picture(path: [u8], side: u64) -> Option<Bitmap> needs { MediaNeeds } 
 }
 
 /// An item of a zip that is not called one.
-fn read_packed(path: [u8], item: str) -> Vec<u8> needs { MediaNeeds } fails { ArchiveFault } {
-    let map = try { std.os.mmap_ro(text_of(path))? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+fn read_packed(path: [u8], item: str) -> Vec<u8> needs { MediaNeeds } fails { opah.codecs.ArchiveFault } {
+    let map = try { std.os.mmap_ro(text_of(path))? } catch { std.os.Errno { code } => fail opah.codecs.ArchiveFault.Unreadable { code } }
     defer shut(move map)
     let data = map.view_of()
     let z = read_zip(data)?
@@ -217,7 +217,7 @@ fn read_packed(path: [u8], item: str) -> Vec<u8> needs { MediaNeeds } fails { Ar
         z.unpack(data, i, "", { x => { out.push_bytes(x); true } })?
         return out
     }
-    fail ArchiveFault.NotRead
+    fail opah.codecs.ArchiveFault.NotRead
 }
 
 /// The first picture of a comic or a book.
@@ -239,8 +239,8 @@ fn first_page(path: [u8], side: u64) -> Option<Bitmap> needs { MediaNeeds } {
     decoded(data.view_of(), side)
 }
 
-fn zip_items(path: [u8]) -> Vec<ArchiveItem> needs { MediaNeeds } fails { ArchiveFault } {
-    let map = try { std.os.mmap_ro(text_of(path))? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+fn zip_items(path: [u8]) -> Vec<ArchiveItem> needs { MediaNeeds } fails { opah.codecs.ArchiveFault } {
+    let map = try { std.os.mmap_ro(text_of(path))? } catch { std.os.Errno { code } => fail opah.codecs.ArchiveFault.Unreadable { code } }
     defer shut(move map)
     read_zip(map.view_of())?.items.clone()
 }
