@@ -14,20 +14,22 @@ English, Japanese, Arabic, Hebrew, Russian, French, German and Spanish.
 
 ## Windows
 
-Tried in Wine 11 only: files, the recycle bin, archives, tags, and the window with a folder that changes. The dock runs there on a black ground,
-because Wine lacks the part of Windows that makes it transparent.
+File commands (copy, move, zip, 7z, hashes, `$Recycle.Bin` trash and restore, delete) pass on real Windows (`windows-latest` in CI via
+`tools/windows/try.ps1`). The window itself (Direct3D 12), tags and live folder updates were tried in Wine 11 only, not on Windows by hand; the
+dock runs in Wine on a black ground because Wine lacks the part of Windows that makes it transparent.
 
 - Not there: Explorer's own context menu, being the default file manager.
 
 ## macOS
 
-Never run. The Blood code compiles for it, and every name it asks for exists in macOS or in the window's host. The host is in Objective-C and
-was changed without a compiler at hand, so expect to mend something first.
+Builds, links with its Objective-C/Metal host, and passes all 24 unit tests on macOS arm64 (`macos-15` in CI). The window itself has not been
+opened or tried by hand on a Mac yet.
 
 ## The workflow
 
-`.github/workflows/build.yml` builds for all three and tries the Windows program on Windows. It has not run yet; its steps for Linux (Ubuntu
-24.04, with tests and checks) and for building the Windows program (Fedora 45) were tried in containers.
+`.github/workflows/build.yml` builds and tests Linux (`ubuntu-24.04`), builds and tests macOS (`macos-15`), cross-builds Windows (in a
+`fedora:45` container), and runs `tools/windows/try.ps1` on `windows-latest`. Tags (`v*`) create a release with all three archives and
+`SHA256SUMS.txt`.
 
 ## What rustyfiles does and Opah does not
 

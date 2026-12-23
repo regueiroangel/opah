@@ -52,14 +52,24 @@ again from Rust in Blood, with a window that is drawn on the graphics card and n
 | System | How far it is |
 |---|---|
 | Linux | Its home. Unit tests, file checks and every page of the window, on Fedora 45 with GNOME (Wayland and Xwayland). Other desktops: not tried. |
-| Windows | Builds. Tried in Wine 11 only, never on Windows itself. |
-| macOS | The Blood code compiles for it. The program has never been linked or run there. |
+| Windows | Builds, and file commands, archives and the Recycle Bin pass on Windows (`windows-latest`). The window itself was only tried in Wine 11. |
+| macOS | Builds and passes the 24 unit tests on macOS arm64 (`macos-15`). The window has not been tried by hand yet. |
 
 What each of them lacks, and what rustyfiles does that Opah does not, is in [docs/status.md](docs/status.md).
 
 ## Install
 
-There are no packages yet; building takes a minute or two. On Linux you need
+### Download a release
+
+Prebuilt binaries for Linux, Windows and macOS are on the [Releases](https://github.com/regueiroangel/opah/releases/latest) page, with `SHA256SUMS.txt`:
+
+- **Linux (x86_64):** unpack `opah-linux-x86_64.tar.gz` and run `opah/bin/opah` (or copy the tree under `~/.local`). Needs a Vulkan driver and Wayland/X11 + FreeType/HarfBuzz/Fontconfig libraries.
+- **Windows (x86_64):** unpack `opah-windows-x86_64.zip` and run `opah.exe` (window, Direct3D 12) or `opah-cli.exe` (command line). No extra DLLs are needed.
+- **macOS (arm64):** unpack `opah-macos-arm64.tar.gz` and run `./opah` (Metal). The binary is unsigned; if Gatekeeper blocks it, allow it in System Settings or remove the quarantine attribute (`xattr -d com.apple.quarantine opah`).
+
+### Build from source
+
+Building takes a minute or two. On Linux you need
 [Blood 0.0.19](https://github.com/anomalyco/blood), clang 19 or later, a Vulkan driver, and a few development packages:
 
 ```sh

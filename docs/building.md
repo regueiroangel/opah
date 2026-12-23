@@ -55,7 +55,7 @@ On Windows, `tools/windows/try.ps1 opah-cli.exe` runs the file commands on files
 tools/fetch.sh && mkdir -p build && blood build opah.main -o build/opah
 ```
 
-Nobody has done this yet: see [status.md](status.md). It draws with Metal, so wgpu-native is not needed.
+It builds and passes the unit tests in CI on `macos-15`, though the window itself has not been tried by hand yet: see [status.md](status.md). It draws with Metal, so wgpu-native is not needed.
 
 ## Checking your build
 
