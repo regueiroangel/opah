@@ -25,7 +25,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -yqq --no-install-recommends libwayland-client0 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libxcb-randr0 libxcb-xkb1 libharfbuzz0b libfontconfig1
       - run: sh install.sh
-      - run: test -x "$HOME/.local/bin/opah" || test -x "$HOME/Applications/Opah.app/Contents/MacOS/opah"
+      - run: |
+          test -x "$HOME/.local/bin/opah" || test -x "$HOME/Applications/Opah.app/Contents/MacOS/opah"
 
   windows:
     runs-on: windows-latest
@@ -35,4 +36,5 @@ jobs:
       - shell: powershell
         run: Get-Content install.ps1 -Raw | Invoke-Expression
       - shell: powershell
-        run: & "$env:LOCALAPPDATA\Programs\Opah\opah-cli.exe" --version
+        run: |
+          & "$env:LOCALAPPDATA\Programs\Opah\opah-cli.exe" --version
