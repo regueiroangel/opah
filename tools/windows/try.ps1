@@ -1,12 +1,12 @@
-# Runs the commands of the Windows program on files of its own and stops at the first wrong answer. usage: try.ps1 PROGRAM
+﻿# Runs the commands of the Windows program on files of its own and stops at the first wrong answer. usage: try.ps1 PROGRAM
 param([Parameter(Mandatory)][string]$Program)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $opah = (Resolve-Path $Program).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) "opah-try-$PID"
-New-Item -ItemType Directory "$work/a/sub", "$work/b ñ", "$work/out" | Out-Null
-Set-Content -NoNewline "$work/a/one.txt" 'one'
-Set-Content -NoNewline "$work/a/sub/日本.txt" 'two'
+New-Item -ItemType Directory -Force "$work/a/sub", "$work/b ñ", "$work/out" | Out-Null
+[IO.File]::WriteAllText("$work/a/one.txt", 'one')
+[IO.File]::WriteAllText("$work/a/sub/日本.txt", 'two')
 (Get-Item "$work/a/one.txt").LastWriteTimeUtc = '2020-02-03T04:05:06Z'
 Set-Location $work
 function Run { & $opah @args 2>$null; if ($LASTEXITCODE -ne 0) { throw "failed: $args" } }
