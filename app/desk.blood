@@ -1,0 +1,141 @@
+/// The desktop: the wallpaper with the files of the desktop folder on it, in columns from the left. It is the file window without its frame and
+/// bars, so that menus, dragging, renaming and all the rest work as there. What opens a folder opens a window.
+namespace opah
+
+/// How wide a tile of the desktop is, and what stays free over and under them for the bars of the system and the dock.
+pub const DESK_TILE: f32 = 108.0
+pub const DESK_TOP: f32 = 42.0
+pub const DESK_LOW: f32 = 72.0
+
+/// The folder with the files of the desktop.
+fn desk_folder() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    for (k, path) in user_folders() { if USER_FOLDERS[k].0 == "DESKTOP" { return path.clone() } }
+    home_folder()
+}
+
+/// The acts of the desktop: true when `act` is done, or has no sense there.
+fn App.desk_act(mut a: App, act: Act, picked: Vec<std.bytes.Bytes>) -> bool needs { ActNeeds } {
+    let folder = text_of(a.tab().path)
+    match act {
+        .OpenTab => for p in picked { a.run_self(text_of(p)) }
+        .OpenLocation => a.run_self(folder)
+        .Settings => a.run_self("settings:")
+        .Hidden => {
+            // (not kept: the window has its own choice)
+            a.settings.hidden = !a.settings.hidden
+            a.read(0, true)
+        }
+        .Open | .Copy | .Cut | .Paste | .Trash | .Delete | .Rename | .NewFolder | .NewFile | .Undo | .PickAll | .PickNone | .PickOthers | .Duplicate | .Reload | .Extract | .Pack | .Cancel | .Escape | .First | .Last | .PageUp | .PageDown | .CopyPath | .Terminal | .Quit | .Dock | .Sizes | .FolderSizes => return false
+        _ => {}
+    }
+    true
+}
+
+fn desk_items(a: App, t: Tab, m: Menu, mut out: Vec<MenuItem>) needs { Words } {
+    add_item(mut out, "New folder", "Ctrl+Shift+N", .FolderPlus, .NewFolder, 0)
+    add_item(mut out, "New text document", "", .FilePlus, .NewFile, 0)
+    if a.clip.paths.len() > 0 { add_item(mut out, "Paste", "Ctrl+V", .ClipboardPaste, .Paste, 0) }
+    add_item(mut out, "Open file location", "", .FolderOpen, .OpenLocation, 1)
+    add_item(mut out, "Open in terminal", "", .SquareTerminal, .Terminal, 1)
+    if t.rows.len() > 0 { out.push(MenuItem { label: tr("Sort"), keys: "", line: .ArrowUpDown, msg: .Menu { kind: .Sort, x: m.x, y: m.y, place: 0 }, group: 2, on: false, tint: 0 }) }
+    add_choice(mut out, "Show hidden items", "Ctrl+H", .Eye, a.settings.hidden, .Do { act: .Hidden }, 2)
+    if a.undo.len() > 0 { add_item(mut out, "Undo", "Ctrl+Z", .Undo, .Undo, 2) }
+    add_item(mut out, "Settings", "", .Settings, .Settings, 3)
+    add_item(mut out, "Close the desktop", "", .X, .Quit, 3)
+}
+
+/// The colours over a picture: light letters, whatever the theme.
+fn desk_look(l: Look) -> Look {
+    let white = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    Look { text: white, dim: white.with_alpha(0.75), faint: white.with_alpha(0.55), hover: white.with_alpha(0.13), press: white.with_alpha(0.2), pick: l.accent.with_alpha(0.38), pick_edge: l.accent, pick_idle: white.with_alpha(0.16), ..l }
+}
+
+fn draw_desk(a: App, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let l = a.look()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x16181D, 1.0)), color: .Some(l.text) }) }) { mut v =>
+        if a.wall is .Some((id, _)) { v.image_styled("wall", ui.Size { w: a.width, h: a.height }, id, v.style(ui.Style { fade_enter: true })) }
+        v.col("main", ui.Box.fill()) { mut v => v.row("body", ui.Box.fill()) { mut v => v.col("card", ui.Box.fill()) { mut v =>
+            v.spacer("above", .Fill, .Fixed(DESK_TOP))
+            v.row("mid", ui.Box.fill()) { mut v => v.col("pane0", ui.Box.fill()) { mut v =>
+                let t: view Tab = a.tab()
+                draw_list(a, desk_look(l), 0, t, mut v)
+            } }
+        } } }
+        v.key(ui.KeyIn.Char { ch: NUDGE }, ui.Mods {}, .Nudge)
+        // (what an operation says, where a window has its status line)
+        if a.running > 0 || a.note != "" && a.dialog is .None {
+            v.col("said", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: insets(0.0, 0.0, 0.0, DESK_LOW + 10.0) }) { mut v =>
+                v.row("card", ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 12.0, style: card_over(mut v, l, 19.0, 0.0) }) { mut v =>
+                    v.spacer("a", .Fixed(8.0), .Fill)
+                    if a.running > 0 {
+                        let (part, count) = a.progress()
+                        v.text("busy", "${a.busy}  $count", words(mut v, 12.5, ui.FACE_REGULAR, l.text))
+                        meter(mut v, l, "track", 140.0, 4.0, part, l.accent)
+                        small_tool(mut v, l, "stop", .X, tr("Cancel"), 24.0, 13.0, .Do { act: .Cancel })
+                    } else { v.text("note", cut_to(mut v, a.note, 12.5, ui.FACE_REGULAR, a.width * 0.6), words(mut v, 12.5, ui.FACE_REGULAR, if a.note_bad { l.bad } else { l.text })) }
+                    v.spacer("b", .Fixed(8.0), .Fill)
+                }
+            }
+        }
+        draw_dragged(a, l, mut v)
+        draw_menu(a, l, mut v)
+        draw_dialog(a, l, mut v)
+    }
+    if a.dialog is .None && !(a.menu is .Some(_)) {
+        let none = ui.Mods {}
+        v.key(.Escape, none, .Do { act: .Escape })
+        v.key(.F { n: 5 }, none, .Do { act: .Reload })
+        v.key(letter(104), ui.Mods { cmd: true }, .Do { act: .Hidden })
+        v.key(letter(110), ui.Mods { cmd: true, shift: true }, .Do { act: .NewFolder })
+    }
+}
+
+/// The name of a tile over a picture: the letters with their shadow.
+fn shaded_text(mut v: ui.View<Msg>, name: str, ink: ui.Color) {
+    v.stack("shaded", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        for (key, dx, dy, dark) in [("s1", 1.0f32, 1.0f32, 0.75f32), ("s2", 0.0, 1.5, 0.45), ("s3", 1.5, 0.0, 0.3)] {
+            v.col(key, ui.Box { w: .Hug, h: .Hug, pad: insets(dx, dy, 0.0, 0.0) }) { mut v => v.text("text", name, words(mut v, 12.0, ui.FACE_MEDIUM, ui.Color.from_rgb(0x000000, dark))) }
+        }
+        v.text("text", name, words(mut v, 12.0, ui.FACE_MEDIUM, ink))
+    }
+}
+
+/// The file of the wallpaper, "" when there is none.
+fn wall_file() -> str needs { std.sys.Process } {
+    if std.os.target() is .MacOs { return asked("osascript", ["-e", "tell application \"System Events\" to get picture of current desktop"]).trim().clone() }
+    if std.os.target() is .Windows {
+        // "    WallPaper    REG_SZ    C:\..."
+        for line in asked("reg", ["query", "HKCU\\Control Panel\\Desktop", "/v", "WallPaper"]).lines() {
+            let at = try { line.find("REG_SZ")? } catch { std.NotFound => continue }
+            return line[at + 6..line.len()].trim().clone()
+        }
+        return ""
+    }
+    let dark = asked("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"]).contains("dark")
+    if asked("gsettings", ["get", "org.gnome.desktop.background", "picture-options"]).contains("none") { return "" }
+    let url = asked("gsettings", ["get", "org.gnome.desktop.background", if dark { "picture-uri-dark" } else { "picture-uri" }]).trim().replace("'", "")
+    if url.starts_with("file://") { text_of(unescape_path(bytes_of(url[7..url.len()]))) } else { "" }
+}
+
+/// The wallpaper cut to the shape of the screen; None when it is the one that is `known`, or cannot be read.
+pub fn wallpaper(known: str, w: f32, h: f32) -> (str, Option<Bitmap>) needs { MediaNeeds } {
+    let file = wall_file()
+    if file == "" || file == known { return (file, .None) }
+    let side = std.num.min(whole(std.num.max(w, h) * 1.5), 3840)
+    let b = picture_in(bytes_of(file), side, 1) ?? return (file, .None)
+    (file, .Some(cut_to_shape(b, w, h)))
+}
+
+/// The middle of a picture, as large as it can be with the shape of `w` by `h`.
+pub fn cut_to_shape(b: Bitmap, w: f32, h: f32) -> Bitmap {
+    let cut_w = std.num.max(std.num.min(b.w, whole(b.h.to_f32() * w / h + 0.5)), 1)
+    let cut_h = std.num.max(std.num.min(b.h, whole(b.w.to_f32() * h / w + 0.5)), 1)
+    if cut_w == b.w && cut_h == b.h { return b.clone() }
+    let (left, top) = ((b.w - cut_w) / 2, (b.h - cut_h) / 2)
+    let rgba: Vec<u8> = Vec.with_capacity(cut_w * cut_h * 4)
+    for y in top..top + cut_h {
+        let from = (y * b.w + left) * 4
+        for b in b.rgba.view_of()[from..from + cut_w * 4] { rgba.push(b) }
+    }
+    Bitmap { w: cut_w, h: cut_h, rgba }
+}

@@ -1,0 +1,216 @@
+/// What the right side of the dock shows and changes: sound, light, network, battery, and what is playing. On Linux it asks the usual programs
+/// (wpctl, nmcli, busctl) and /sys; what does not answer is left out of the dock.
+namespace opah
+
+/// `volume` and `light` go from 0 to 100 and are below 0 where there is none; `battery` too.
+pub struct System {
+    volume: i64, muted: bool, sink: str
+    light: i64
+    battery: i64, charging: bool
+    /// "wifi", "ethernet" or "" for no connection, and its name.
+    net: str, net_name: str, wifi: Option<bool>, bluetooth: Option<bool>
+    dark: Option<bool>, night: Option<bool>, quiet: Option<bool>
+    player: str, title: str, artist: str, cover: str, plays: bool, at_s: u64, length_s: u64
+}
+
+pub fn System.none() -> System {
+    System {
+        volume: -1, muted: false, sink: "", light: -1, battery: -1, charging: false, net: "", net_name: "", wifi: .None, bluetooth: .None, dark: .None, night: .None, quiet: .None
+        player: "", title: "", artist: "", cover: "", plays: false, at_s: 0, length_s: 0
+    }
+}
+
+fn asked(program: str, args: Vec<str>) -> str needs { std.sys.Process } { text_of(run_tool(program, args, 262144, 3) ?? []) }
+
+/// `closely`: with what only the open panel shows.
+pub fn System.now(closely: bool) -> System needs { std.sys.Fs, std.sys.Process } {
+    let s = System.none()
+    if std.os.target() is .Linux { s.ask_linux(closely) }
+    if std.os.target() is .MacOs { s.ask_mac() }
+    s
+}
+
+fn System.ask_mac(mut s: System) needs { std.sys.Process } {
+    let said = asked("osascript", ["-e", "output volume of (get volume settings) & \" \" & output muted of (get volume settings)"])
+    let numbers = numbers_in(said)
+    if numbers.len() > 0 { s.volume = numbers[0] }
+    s.muted = said.contains("true")
+    let power = asked("pmset", ["-g", "batt"])
+    for line in power.lines() { if line.contains("%") {
+        let before = first_part(line, "%")
+        let n = numbers_in(before)
+        if n.len() > 0 { s.battery = n[n.len() - 1] }
+    } }
+    s.charging = power.contains("AC Power")
+    s.dark = .Some(run_tool("defaults", ["read", "-g", "AppleInterfaceStyle"], 256, 2) is .Some(_))
+}
+
+/// The whole numbers in a text, in their order.
+fn numbers_in(text: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let n: i64 = -1
+    for b in bytes_of(text).view_of() {
+        if b >= '0' && b <= '9' { n = std.num.max(n, 0) % 100000000000000 * 10 + (b - '0').to_i64() } else if n >= 0 {
+            out.push(n)
+            n = -1
+        }
+    }
+    if n >= 0 { out.push(n) }
+    out
+}
+
+fn last_of(parts: Vec<str>) -> str { if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() } }
+
+fn first_number(text: str, other: i64) -> i64 {
+    let n = numbers_in(text)
+    if n.is_empty() { other } else { n[0] }
+}
+
+fn System.ask_linux(mut s: System, closely: bool) needs { std.sys.Fs, std.sys.Process } {
+    // "Volume: 0.45 [MUTED]"
+    let sound = asked("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"])
+    let parts = numbers_in(sound)
+    if parts.len() >= 2 { s.volume = std.num.min(parts[0] * 100 + parts[1], 150) }
+    s.muted = sound.contains("MUTED")
+    if light_folder() is .Some(f) {
+        let most = std.num.max(first_number(std.sys.Fs.read_text("$f/max_brightness") ?? "", 1), 1)
+        s.light = (first_number(std.sys.Fs.read_text("$f/brightness") ?? "", 0)) * 100 / most
+    }
+    for e in (std.sys.Fs.list("/sys/class/power_supply") ?? []) {
+        let f = "/sys/class/power_supply/${e.name}"
+        if (std.sys.Fs.read_text("$f/type") ?? "").trim() != "Battery" || (std.sys.Fs.read_text("$f/scope") ?? "").trim() == "Device" { continue }
+        s.battery = first_number(std.sys.Fs.read_text("$f/capacity") ?? "", -1)
+        s.charging = (std.sys.Fs.read_text("$f/status") ?? "").trim() != "Discharging"
+    }
+    for line in asked("nmcli", ["-t", "-f", "TYPE,STATE,CONNECTION", "device"]).lines() {
+        let f: Vec<str> = []
+        for p in line.split(":") { f.push(p.clone()) }
+        if f.len() < 3 || f[1] != "connected" || f[0] != "wifi" && f[0] != "ethernet" { continue }
+        // (the cable goes first)
+        if s.net == "" || f[0] == "ethernet" {
+            s.net = f[0].clone()
+            s.net_name = f[2].clone()
+        }
+    }
+    if !closely { return }
+    for line in asked("wpctl", ["inspect", "@DEFAULT_AUDIO_SINK@"]).lines() { if line.contains("node.description") { s.sink = last_of(quoted_parts(line)) } }
+    let wifi = asked("nmcli", ["radio", "wifi"])
+    if wifi != "" { s.wifi = .Some(wifi.trim() == "enabled") }
+    let blue = asked("bluetoothctl", ["show"])
+    if blue.contains("Powered:") { s.bluetooth = .Some(blue.contains("Powered: yes")) }
+    let scheme = asked("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"])
+    if scheme != "" { s.dark = .Some(scheme.contains("dark")) }
+    let night = asked("gsettings", ["get", "org.gnome.settings-daemon.plugins.color", "night-light-enabled"])
+    if night != "" { s.night = .Some(night.contains("true")) }
+    let banners = asked("gsettings", ["get", "org.gnome.desktop.notifications", "show-banners"])
+    if banners != "" { s.quiet = .Some(banners.contains("false")) }
+    s.ask_player()
+}
+
+const PLAYER: str = "org.mpris.MediaPlayer2.Player"
+
+/// The player that plays, or the first that could.
+fn System.ask_player(mut s: System) needs { std.sys.Process } {
+    for line in asked("busctl", ["--user", "--no-pager", "--no-legend", "--acquired", "list"]).lines() {
+        if !line.starts_with("org.mpris.MediaPlayer2.") { continue }
+        let name = first_part(line, " ")
+        let said = asked("busctl", ["--user", "get-property", name.clone(), "/org/mpris/MediaPlayer2", PLAYER, "PlaybackStatus", "Metadata"])
+        let q = quoted_parts(said)
+        if q.is_empty() { continue }
+        let plays = q[0] == "Playing"
+        if s.player != "" && !plays { continue }
+        s.player = name.clone()
+        s.plays = plays
+        s.title = after_key(q, "xesam:title")
+        s.artist = after_key(q, "xesam:artist")
+        s.cover = after_key(q, "mpris:artUrl")
+        s.length_s = number_after(said, "\"mpris:length\"") / 1000000
+        s.at_s = number_after(asked("busctl", ["--user", "get-property", name.clone(), "/org/mpris/MediaPlayer2", PLAYER, "Position"]), "x") / 1000000
+        if plays { return }
+    }
+}
+
+fn after_key(parts: [str], key: str) -> str {
+    for i in 1..parts.len() { if parts[i - 1] == key { return parts[i].clone() } }
+    ""
+}
+
+fn number_after(text: str, key: str) -> u64 {
+    let at = try { text.find(key)? } catch { std.NotFound => return 0 }
+    let n = numbers_in(text[at + key.len()..text.len()])
+    if n.is_empty() { 0 } else { n[0].to_u64() }
+}
+
+/// The texts between quotes, as busctl and wpctl write them.
+fn quoted_parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = std.bytes.Bytes.new()
+    let inside = false
+    let bare = false
+    for b in bytes_of(text).view_of() {
+        if !inside {
+            if b == '"' { inside = true }
+            continue
+        }
+        if bare {
+            now.push_byte(if b == 'n' { ' ' } else { b })
+            bare = false
+        } else if b == '\\' { bare = true } else if b == '"' {
+            out.push(text_of(now))
+            now.truncate(0)
+            inside = false
+        } else { now.push_byte(b) }
+    }
+    out
+}
+
+fn light_folder() -> Option<str> needs { std.sys.Fs } {
+    for e in (std.sys.Fs.list("/sys/class/backlight") ?? []) { return .Some("/sys/class/backlight/${e.name}") }
+    .None
+}
+
+pub enum Change {
+    Volume { to: u64 }
+    Mute
+    Light { to: u64 }
+    Wifi { on: bool }
+    Bluetooth { on: bool }
+    Dark { on: bool }
+    Night { on: bool }
+    Quiet { on: bool }
+    /// "PlayPause", "Next" or "Previous".
+    Player { name: str, what: str }
+    Lock
+    Sleep
+    Leave
+    Restart
+    Off
+}
+
+/// Does it and says whether it went well.
+pub fn Change.apply(c: Change) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let on_mac = std.os.target() is .MacOs
+    let on_windows = std.os.target() is .Windows
+    match c {
+        .Volume { to } => if on_mac { run_quietly("osascript", ["-e", "set volume output volume $to"], 5) == "" } else { run_quietly("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", "$to%"], 5) == "" }
+        .Mute => if on_mac { run_quietly("osascript", ["-e", "set volume output muted not (output muted of (get volume settings))"], 5) == "" } else { run_quietly("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], 5) == "" }
+        .Light { to } => {
+            let Some(f) = light_folder() else { return false }
+            let most = first_number(std.sys.Fs.read_text("$f/max_brightness") ?? "", 0)
+            // (never fully dark: nothing could be seen to turn it up again)
+            let n = std.num.max(most * std.num.max(to, 2).to_i64() / 100, 1)
+            run_quietly("busctl", ["call", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "SetBrightness", "ssu", "backlight", text_of(leaf_of(bytes_of(f))), "$n"], 5) == ""
+        }
+        .Wifi { on } => run_quietly("nmcli", ["radio", "wifi", if on { "on" } else { "off" }], 10) == ""
+        .Bluetooth { on } => run_quietly("bluetoothctl", ["power", if on { "on" } else { "off" }], 10) == ""
+        .Dark { on } => if on_mac { run_quietly("osascript", ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to $on"], 5) == "" } else { run_quietly("gsettings", ["set", "org.gnome.desktop.interface", "color-scheme", if on { "prefer-dark" } else { "default" }], 5) == "" }
+        .Night { on } => run_quietly("gsettings", ["set", "org.gnome.settings-daemon.plugins.color", "night-light-enabled", "$on"], 5) == ""
+        .Quiet { on } => run_quietly("gsettings", ["set", "org.gnome.desktop.notifications", "show-banners", "${!on}"], 5) == ""
+        .Player { name, what } => run_quietly("busctl", ["--user", "call", name.clone(), "/org/mpris/MediaPlayer2", PLAYER, what.clone()], 5) == ""
+        .Lock => if on_mac { run_quietly("pmset", ["displaysleepnow"], 5) == "" } else if on_windows { run_quietly("rundll32.exe", ["user32.dll,LockWorkStation"], 5) == "" } else { run_quietly("loginctl", ["lock-session"], 5) == "" }
+        .Sleep => if on_mac { run_quietly("pmset", ["sleepnow"], 5) == "" } else if on_windows { run_quietly("rundll32.exe", ["powrprof.dll,SetSuspendState", "0,1,0"], 5) == "" } else { run_quietly("systemctl", ["suspend"], 10) == "" }
+        .Leave => if on_mac { run_quietly("osascript", ["-e", "tell application \"System Events\" to log out"], 5) == "" } else if on_windows { run_quietly("shutdown.exe", ["/l"], 5) == "" } else { run_quietly("gnome-session-quit", ["--logout"], 5) == "" || run_quietly("loginctl", ["terminate-session", "self"], 5) == "" }
+        .Restart => if on_mac { run_quietly("osascript", ["-e", "tell application \"System Events\" to restart"], 5) == "" } else if on_windows { run_quietly("shutdown.exe", ["/r", "/t", "0"], 5) == "" } else { run_quietly("systemctl", ["reboot"], 10) == "" }
+        .Off => if on_mac { run_quietly("osascript", ["-e", "tell application \"System Events\" to shut down"], 5) == "" } else if on_windows { run_quietly("shutdown.exe", ["/s", "/t", "0"], 5) == "" } else { run_quietly("systemctl", ["poweroff"], 10) == "" }
+    }
+}

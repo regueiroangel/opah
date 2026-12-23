@@ -1,0 +1,4 @@
+#!/bin/sh
+# Clang 19 or later ($CLANG names another than `clang`) with wgpu-native from a folder of our own ($WGPU_DIR), so nothing has to be
+# installed in /usr/local. The program finds the library beside itself, in ../lib, or where it was built.
+exec "${CLANG:-clang}" -I"$WGPU_DIR/include" -L"$WGPU_DIR/lib" -Wl,-rpath,"\$ORIGIN:\$ORIGIN/../lib:$WGPU_DIR/lib" -Wno-unused-command-line-argument "$@"

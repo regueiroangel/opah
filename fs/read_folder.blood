@@ -1,0 +1,58 @@
+/// Reading a folder: the names in one pass, then one `statx` per item, spread over the cores.
+namespace opah
+
+/// Below this many items the threads cost more than they save.
+const STAT_CHUNK: u64 = 512
+const DIRENT_BYTES: u64 = 262144
+const S_IFMT: u32 = 0xF000
+
+/// The items of a folder as they lie on the disk, in no order. A link is an item of its own: it is not followed.
+pub fn read_folder(path: [u8]) -> Listing needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_bytes(path)?
+    defer (move dir).close_quiet()
+    let l = Listing.new()
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    while cur.read_chunk(dir, mut buf, DIRENT_BYTES)? {
+        while cur.next_in_chunk(buf)? is .Some(d) {
+            l.push(buf.view_range(d.name_off, d.name_off + d.name_len), Entry.named())
+            // (the mark of Windows; elsewhere a name with a dot in front)
+            if d.hidden { l.entries[l.len() - 1].flags |= IS_HIDDEN }
+            // (the system reads a name up to its 0, straight from the listing's buffer)
+            l.names.push_byte(0)
+        }
+    }
+    let raw = dir.raw_fd()
+    let names: view std.bytes.Bytes = l.names
+    std.tasks.par_for_chunks_mut(mut l.entries.view_of_mut(), STAT_CHUNK, { _i, mut part => stat_part(raw, names, mut part) })
+    l
+}
+
+/// Fills in what the disk knows about items. Names are read from `names`, relative to the open folder `raw`.
+fn stat_part(raw: i32, names: std.bytes.Bytes, mut part: [Entry]) needs { std.os.Libc } {
+    let dir = std.os.DirFd.from_raw(raw)
+    let stx = std.os.zero_statx()
+    for k in 0..part.len() { stat_entry(dir, names, mut part[k], mut stx) }
+    let _ = std.os.DirFd.into_raw(move dir)
+}
+
+const STAT_FLAGS: i32 = std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC
+/// Type, mode, size, modified and created.
+const STAT_MASK: u32 = 1 | 2 | 0x200 | 0x40 | 0x800
+
+fn stat_entry(dir: std.os.DirFd, names: std.bytes.Bytes, mut e: Entry, mut stx: std.os.StatxBuf) needs { std.os.Libc } {
+    let known = try { stat_in(dir, names, e.name_at.to_u64(), e.name_len.to_u64(), STAT_MASK, mut stx)?; true } catch { std.os.Errno { .. } => false }
+    // (an item that went away meanwhile, or that may not be asked: its name still shows)
+    if !known { return }
+    let kind = stx.mode.to_u32() & S_IFMT
+    e.mode = stx.mode.to_u32()
+    if kind == 0x4000 { e.flags |= IS_DIR } else {
+        e.size = stx.size
+        if kind == 0xA000 { e.flags |= IS_LINK } else if kind != 0x8000 { e.flags |= IS_SPECIAL }
+    }
+    if std.os.target() is .MacOs && stx.attributes & 2 != 0 { e.flags |= IS_HIDDEN }
+    e.modified_ms = millis(stx.mtime_sec, stx.mtime_nsec)
+    e.created_ms = if stx.mask & 0x800 != 0 { millis(stx.btime_sec, stx.btime_nsec) } else { e.modified_ms }
+}
+
+fn millis(sec: i64, nsec: u32) -> i64 { sec * 1000 + (nsec / 1000000).to_i64() }

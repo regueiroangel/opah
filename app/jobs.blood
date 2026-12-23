@@ -1,0 +1,307 @@
+/// Work that takes time runs beside the window, one job after another, and reports back through a channel.
+namespace opah
+
+pub enum Job {
+    Transfer { plan: TransferPlan }
+    Trash { paths: Vec<std.bytes.Bytes> }
+    Delete { paths: Vec<std.bytes.Bytes> }
+    EmptyTrash
+    Restore { items: Vec<TrashedItem> }
+    MoveBack { done: Vec<Moved> }
+    Search { root: std.bytes.Bytes, text: str, hidden: bool }
+    Extract { path: std.bytes.Bytes, folder: std.bytes.Bytes, password: str }
+    Pack { paths: Vec<std.bytes.Bytes>, to: std.bytes.Bytes, password: str }
+    Sizes { root: std.bytes.Bytes }
+    Doubles { root: std.bytes.Bytes }
+    Peek { path: std.bytes.Bytes, page: u64 }
+    /// A look at a file inside an archive.
+    PeekPacked { path: std.bytes.Bytes, archive: std.bytes.Bytes, item: str, password: str }
+    Thumb { path: std.bytes.Bytes, key: str }
+    Hash { path: std.bytes.Bytes }
+    /// See [[desktop_look]].
+    SystemLook
+    /// The picture of the desktop, unless it is the `known` one.
+    Wall { known: str, w: f32, h: f32 }
+    /// Plays sound, or film with its sound; the pictures come back one by one.
+    Play { path: std.bytes.Bytes, film: bool, sound: bool, w: u64, h: u64, from: u64, run: u64 }
+    Convert { paths: Vec<std.bytes.Bytes>, to: str }
+    Compare { first: std.bytes.Bytes, second: std.bytes.Bytes }
+    /// The items of an archive, to browse in it.
+    Look { path: std.bytes.Bytes, archive: std.bytes.Bytes, inside: str, password: str }
+    /// Some items of an archive to a folder.
+    Unpack { archive: std.bytes.Bytes, items: Vec<str>, inside: str, folder: std.bytes.Bytes, password: str, open: bool }
+    NetList { url: std.bytes.Bytes, secret: str }
+    Net { what: str, urls: Vec<std.bytes.Bytes>, work: NetWork, secret: str }
+    /// Brings a file of another machine here and opens it.
+    NetOpen { url: std.bytes.Bytes, secret: str }
+    Mount { url: str, user: str, secret: str }
+    FolderSize { path: std.bytes.Bytes }
+}
+
+pub enum Done {
+    /// `undo`: how to take it back, as [[Undo]] has it.
+    Files { what: str, out: Outcome, undo: UndoKind }
+    Found { root: std.bytes.Bytes, hits: Listing, note: str }
+    Made { path: std.bytes.Bytes }
+    Report { title: str, lines: Vec<str> }
+    Failed { text: str }
+    Peeked { path: std.bytes.Bytes, seen: Seen }
+    Drawn { key: str, picture: Option<Bitmap> }
+    Hashed { path: std.bytes.Bytes, sums: Option<Sums> }
+    SystemLook { look: (u8, u64) }
+    Walled { file: str, picture: Option<Bitmap> }
+    Frame { path: std.bytes.Bytes, picture: Bitmap, run: u64, ms: u64 }
+    PlayedTo { run: u64, ms: u64 }
+    Played { run: u64, went: bool }
+    Compared { first: std.bytes.Bytes, second: std.bytes.Bytes, a: Vec<Against>, b: Vec<Against> }
+    /// `locked`: it needs a password, or another one than was given.
+    Looked { path: std.bytes.Bytes, archive: std.bytes.Bytes, inside: str, items: Vec<ArchiveItem>, password: str, fault: str, locked: bool }
+    Listed { asked: std.bytes.Bytes, path: std.bytes.Bytes, list: Listing, fault: str, locked: bool }
+    OpenThis { path: std.bytes.Bytes }
+    /// An archive to unpack wants a password.
+    Locked { path: std.bytes.Bytes, wrong: bool, again: Job }
+    Mounted { url: str, path: std.bytes.Bytes, fault: str, locked: bool }
+    Measured { path: std.bytes.Bytes, bytes: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum UndoKind { No, Moves, Trashed, Copies }
+
+bundle JobNeeds = { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, LocaleSys, FilesSys, Words, Given }
+
+/// What a job must know of the user. The threads cannot ask: the environment belongs to the first one.
+pub struct User { home: str, trash: Trash, cache: str, thumbs: str }
+
+pub fn User.now() -> User needs { std.sys.Env } {
+    User { trash: Trash.of_user(), cache: cache_folder(), thumbs: thumb_folder(), home: home_folder() }
+}
+
+/// The folders on the screen with the time of their last change, and the window to wake when another time is there. The window can
+/// then sleep: a look every second from its own thread would draw it every second too.
+pub struct Watched {
+    folders: std.sync.Mutex<Vec<(std.bytes.Bytes, i64)>>
+    window: std.sync.Atomic<u64>
+}
+
+pub fn Watched.new() -> Watched { Watched { folders: std.sync.Mutex.new([]), window: std.sync.Atomic.new(0u64) } }
+
+pub fn Watched.release(move w: Watched) {
+    let Watched { folders, window } = move w
+    let _ = std.sync.Mutex.into_inner(move folders)
+    let _ = std.sync.Atomic.into_inner(move window)
+}
+
+/// The one call of the window that any thread may make.
+shareable extern service WakeSys {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// The key a thread presses to wake the window: no keyboard has it.
+pub const NUDGE: u32 = 0xE0B1
+
+pub fn Watched.wake(w: Watched) needs { WakeSys } {
+    let host = w.window.load(.Acquire)
+    if host != 0 { let _ = WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 0, NUDGE.to_i64(), 0) }
+}
+
+/// [[run_jobs]] for sound and film, which are rare, with a look at the folders every second between them.
+pub fn run_and_watch(user: User, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, progress: Progress, watched: Watched) needs { JobNeeds, WakeSys } {
+    loop {
+        match jobs.recv_timeout(1000000000) {
+            .Ok(job) => take_job(user, job, results, progress)
+            .Err(why) => {
+                if why is .Closed { return }
+                let folders: Vec<(std.bytes.Bytes, i64)> = []
+                watched.folders.with { mut f => folders = f.clone() }
+                // (an answer nobody waited for wakes it too)
+                let other = results.len() > 0
+                for (path, stamp) in folders { if stamp_of(path) != stamp { other = true } }
+                if other { watched.wake() }
+            }
+        }
+    }
+}
+
+/// Takes jobs until the channel is shut.
+pub fn run_jobs(user: User, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, progress: Progress) needs { JobNeeds } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        take_job(user, job, results, progress)
+    }
+}
+
+fn take_job(user: User, job: Job, results: std.sync.Channel<Done>, progress: Progress) needs { JobNeeds } {
+    if job is .Play { path, film, sound, w, h, from, run } {
+        progress.reset()
+        let went = play_file(path, film, sound, w, h, from, run, results, progress)
+        // (a film still has its pictures where nothing takes the sound)
+        if !went && film && sound { went = play_file(path, film, false, w, h, from, run, results, progress) }
+        let _ = results.try_send(.Played { run, went })
+        return
+    }
+    let done = run_job(user, job, progress)
+    let _ = results.try_send(move done)
+}
+
+fn run_job(user: User, job: Job, progress: Progress) -> Done needs { JobNeeds } {
+    match job {
+        .Transfer { plan } => {
+            let out = run_transfer(plan, progress)
+            let moved = plan.kind == .Move
+            .Files { what: if moved { "Moved" } else { "Copied" }, out, undo: if moved { .Moves } else { .Copies } }
+        }
+        .Trash { paths } => {
+            .Files { what: "Moved to the trash", out: user.trash.put(paths, progress), undo: .Trashed }
+        }
+        .Delete { paths } => {
+            let out = remove_all(paths, progress)
+            // (deleted things have no place to come back from: only their number counts)
+            for p in paths { if look_at(p) is .None { out.done.push(Moved { from: p.clone(), to: p.clone() }) } }
+            .Files { what: "Deleted", out, undo: .No }
+        }
+        .EmptyTrash => {
+            .Files { what: "Trash emptied", out: user.trash.empty(progress), undo: .No }
+        }
+        .Restore { items } => {
+            .Files { what: "Restored", out: user.trash.restore(items, progress), undo: .No }
+        }
+        .SystemLook => .SystemLook { look: desktop_look() }
+        .MoveBack { done } => .Files { what: "Taken back", out: move_back(done, progress), undo: .No }
+        .Search { root, text, hidden } => {
+            let t = std.perf.now_ns()
+            let r = try { search_tree(text_of(root), text, hidden)? } catch { std.os.Errno { code } => return .Failed { text: std.os.Errno.message(std.os.Errno { code }) } }
+            let ms = (std.perf.now_ns() - t) / 1000000
+            let note = "$ms ms"
+            .Found { root: root.clone(), hits: r.hits.clone(), note }
+        }
+        .Extract { path, folder, password } => try { Done.Made { path: extract_archive(path, folder, password, progress)? } } catch { e => if e is .Locked || e is .WrongPassword { .Locked { path: path.clone(), wrong: e is .WrongPassword, again: .Extract { path: path.clone(), folder: folder.clone(), password: "" } } } else { .Failed { text: tr(e.text()) } } }
+        .Pack { paths, to, password } => try { Done.Made { path: create_archive(paths, to, password, progress)? } } catch { e => .Failed { text: tr(e.text()) } }
+        .Sizes { root } => {
+            let tree = try { measure_disk(text_of(root))? } catch { std.os.Errno { code } => return .Failed { text: std.os.Errno.message(std.os.Errno { code }) } }
+            let top = tree.nodes[0]
+            let lines: Vec<str> = ["${size_said(top.size)} · ${items_text(top.files.to_u64())} · ${tr("Size on disk")}: ${size_said(top.allocated)}"]
+            let most = tree.biggest(0)
+            for k in 0..std.num.min(most.len(), 40) {
+                let i = most[k].to_u64()
+                lines.push("${size_said(tree.nodes[i].size)}  ${text_of(tree.name(i))}")
+            }
+            .Report { title: "${tr("Disk usage")}: ${text_of(leaf_of(root))}", lines }
+        }
+        .Doubles { root } => {
+            let tree = try { measure_disk(text_of(root))? } catch { std.os.Errno { code } => return .Failed { text: std.os.Errno.message(std.os.Errno { code }) } }
+            let groups = find_duplicates(tree, user.home)
+            let waste: u64 = 0
+            for g in groups { waste += g.size * (g.files.len() - 1) }
+            let lines: Vec<str> = [tr_with("Space taken by the copies: {}", size_said(waste))]
+            for g in groups {
+                if lines.len() > 40 { break }
+                lines.push("${size_said(g.size)} × ${g.files.len()}")
+                for f in g.files { lines.push("    ${text_of(f.path)}") }
+            }
+            .Report { title: "${tr("Duplicate files")}: ${text_of(leaf_of(root))}", lines }
+        }
+        .Peek { path, page } => .Peeked { path: path.clone(), seen: look_into(path, page) }
+        .PeekPacked { path, archive, item, password } => {
+            let to = child_path(user.cache, "look-${folder_mark(archive)}-${text_of(leaf_of(path))}")
+            let data = try { read_archived(archive, item, 64 * 1048576, password)? } catch { _ => std.bytes.Bytes.new() }
+            let out = Seen { picture: .None, facts: [], lines: [], language: "", note: "", pages: 0, plays: 0 }
+            if data.len() > 0 && (try write_passing(to, data)) is .Ok(_) {
+                out = look_into(to, 1)
+                let _ = try std.os.unlink_bytes(to)
+            }
+            // (only the first page, and no film: the file is not there to play)
+            out.pages = 0
+            out.plays = 0
+            .Peeked { path: path.clone(), seen: move out }
+        }
+        .Wall { known, w, h } => {
+            let (file, picture) = wallpaper(known, w, h)
+            .Walled { file, picture }
+        }
+        .Thumb { path, key } => .Drawn { key: key.clone(), picture: thumb_of(path, user.thumbs) }
+        .Hash { path } => .Hashed { path: path.clone(), sums: try { Option.Some(sums_of(path)?) } catch { std.os.Errno { .. } => Option.None } }
+        .Play { run, .. } => .Played { run, went: false }
+        .Convert { paths, to } => .Files { what: "Converted", out: convert_all(paths, to, progress), undo: .Copies }
+        .Compare { first, second } => {
+            let one = try { read_folder(text_of(first))? } catch { std.os.Errno { code } => return .Failed { text: std.os.Errno.message(std.os.Errno { code }) } }
+            let two = try { read_folder(text_of(second))? } catch { std.os.Errno { code } => return .Failed { text: std.os.Errno.message(std.os.Errno { code }) } }
+            let (a, b) = compare_listings(one, first, two, second, true)
+            .Compared { first: first.clone(), second: second.clone(), a, b }
+        }
+        .Look { path, archive, inside, password } => {
+            let fault = ""
+            let locked = false
+            let items = try { list_archive(archive, password)? } catch { e => {
+                fault = tr(e.text())
+                locked = e is .Locked || e is .WrongPassword
+                []
+            } }
+            .Looked { path: path.clone(), archive: archive.clone(), inside: inside.clone(), items, password: password.clone(), fault, locked }
+        }
+        .Unpack { archive, items, inside, folder, password, open } => {
+            let out = Outcome.new()
+            // (each item gets a name that is free, so the archive's go to a folder of their own first)
+            let made = child_path(folder, ".opah-${folder_mark(archive)}")
+            let code = try { std.os.mkdir_bytes(made, 0o755)?; 0 } catch { std.os.Errno { code } => code }
+            if code != 0 && code != std.os.EEXIST { return .Failed { text: std.os.Errno.message(std.os.Errno { code }) } }
+            let fault = try {
+                unpack_archive(archive, made, Wish.these(items, inside), password, progress)?
+                ""
+            } catch { e => {
+                if e is .Locked || e is .WrongPassword {
+                    let _ = remove_all([made], progress)
+                    return .Locked { path: archive.clone(), wrong: e is .WrongPassword, again: .Unpack { archive: archive.clone(), items: items.clone(), inside: inside.clone(), folder: folder.clone(), password: "", open } }
+                }
+                if e is .Stopped { out.cancelled = true; "" } else { tr(e.text()) }
+            } }
+            if fault == "" { for i in items {
+                let name = leaf_of(i)
+                let from = child_path(made, name)
+                if look_at(from) is .None { continue }
+                let to = free_path(folder, name)
+                let code = try { std.os.rename_bytes(from, to)?; 0 } catch { std.os.Errno { code } => code }
+                if code == 0 { out.done.push(Moved { from: child_path(archive, i), to: to.clone() }) } else { out.fail(to, code) }
+            } }
+            let _ = remove_all([made], Progress.new())
+            if fault != "" { return .Failed { text: fault } }
+            if open && out.done.len() > 0 { return .OpenThis { path: out.done[0].to.clone() } }
+            .Files { what: "Extracted", out, undo: .Copies }
+        }
+        .NetList { url, secret } => try {
+            let (path, list) = net_list(url, secret)?
+            Done.Listed { asked: url.clone(), path, list, fault: "", locked: false }
+        } catch { e => .Listed { asked: url.clone(), path: url.clone(), list: Listing.new(), fault: tr(e.text()), locked: e is .Denied } }
+        .Net { what, urls, work, secret } => .Files { what: what.clone(), out: net_work(urls, work, secret, progress), undo: .No }
+        .NetOpen { url, secret } => {
+            let folder = child_path(user.cache, "remote")
+            let _ = try std.os.mkdir_all(text_of(folder))
+            let out = net_work([url.clone()], .Fetch { folder }, secret, progress)
+            if out.done.len() > 0 { .OpenThis { path: out.done[0].to.clone() } } else { .Files { what: "Opened", out, undo: .No } }
+        }
+        .Mount { url, user: name, secret } => try {
+            Done.Mounted { url: url.clone(), path: mount_place(url, name, secret)?, fault: "", locked: false }
+        } catch { e => .Mounted { url: url.clone(), path: std.bytes.Bytes.new(), fault: tr(e.text()), locked: e is .Denied } }
+        .FolderSize { path } => .Measured { path: path.clone(), bytes: try { measure_disk(text_of(path))?.nodes[0].size } catch { std.os.Errno { .. } => 0 } }
+    }
+}
+
+/// A short mark that tells one path from another in the name of a passing file.
+fn folder_mark(path: [u8]) -> str {
+    let h: u64 = 14695981039346656037
+    for b in path { h = (h ^ b.to_u64()) % 4294967291 * 1099511 % 4294967291 }
+    "$h"
+}
+
+fn write_passing(path: [u8], data: std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    let _ = try std.os.mkdir_all(text_of(parent_of(path)))
+    let copy: Vec<u8> = Vec.with_capacity(data.len())
+    copy.push_bytes(data.view_of())
+    try { std.sys.Fs.write(text_of(path), copy)? } catch { _ => fail std.os.Errno { code: std.os.EIO } }
+}
+
+/// Where this program keeps what it can make again.
+pub fn cache_folder() -> str needs { std.sys.Env } {
+    "${cache_home()}/opah"
+}
+
+pub fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }

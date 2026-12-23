@@ -1,0 +1,66 @@
+/// The user's collation (LC_ALL, LC_COLLATE, LANG), from the C library.
+namespace opah
+
+priv shareable extern service LocaleSys {
+    @target(os: "linux", os: "macos") fn new_locale(mask: i32, @ptr name: [u8], base: u64) -> u64 = "newlocale"
+    @target(os: "linux", os: "macos") fn sort_key(@ptr mut dest: [u8], @ptr src: [u8], n: u64, locale: u64) -> u64 = "strxfrm_l"
+    /// 0x400 asks for the bytes to sort by; `locale` 0 is the user's.
+    @target(os: "windows") fn map_string(locale: u64, what: u32, @ptr text: [u16], len: i32, @ptr mut out: [u8], room: i32, version: u64, reserved: u64, handle: u64) -> i32 = "LCMapStringEx"
+}
+
+
+/// A character's key is asked for once: a folder of Chinese names holds the same few hundred characters again and again.
+pub layer Collation.User(move is_turkish: bool): Collation needs { LocaleSys } {
+    // (never freed: it is made once and asked for the life of the process; 0 where the system lacks the locale)
+    let locale: u64 = user_locale()
+    let known: std.sync.Mutex<Map<u32, Vec<u8>>> = std.sync.Mutex.new(Map.new())
+
+    fn push_key(c: u32, mut out: std.bytes.Bytes) {
+        known.with({ mut keys =>
+            if keys.get_view(c) is .Some(key) {
+                out.push_bytes(key.view_of())
+                return
+            }
+            let key = character_key(locale, c)
+            out.push_bytes(key)
+            let _ = keys.put(c, move key)
+        })
+    }
+    fn turkish() -> bool { is_turkish }
+}
+
+fn user_locale() -> u64 needs { LocaleSys } {
+    if std.os.target() is .Windows { return 1 }
+    LocaleSys.new_locale(if std.os.target() is .MacOs { 1 } else { 8 }, [0u8], 0)
+}
+
+/// Whether the environment names a Turkish locale.
+pub fn names_turkish() -> bool needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_COLLATE", "LANG"] {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { return value.starts_with("tr") }
+    }
+    false
+}
+
+/// The bytes whose plain order is the collation's, none of them 0. Empty where there is no answer: the code point decides.
+fn character_key(locale: u64, c: u32) -> Vec<u8> needs { LocaleSys } {
+    if locale == 0 || c == 0 { return [] }
+    let text = std.bytes.Bytes.new()
+    let _ = text.push_scalar(c)
+    text.push_byte(0)
+    let key: Vec<u8> = Vec.filled(128, 0u8)
+    let room = key.len()
+    if std.os.target() is .Windows {
+        let units = wide_text(text.view_of()[0..text.len() - 1])
+        let got = LocaleSys.map_string(0, 0x400, units.view_of(), units.len().to_i32() - 1, mut key.view_of_mut(), 128, 0, 0, 0)
+        if got <= 1 { return [] }
+        // (its last byte is a 0)
+        key.truncate(got.to_u64() - 1)
+        for k in 0..key.len() { if key[k] == 0 { key[k] = 1 } }
+        return key
+    }
+    let n = LocaleSys.sort_key(mut key.view_of_mut(), text, room, locale)
+    if n >= room { return [] }
+    key.truncate(n)
+    key
+}

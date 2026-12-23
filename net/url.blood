@@ -1,0 +1,174 @@
+/// Addresses of folders on other machines: "sftp://user@host:port/path".
+namespace opah
+
+pub struct Address { scheme: str, user: str, host: str, port: u64, path: std.bytes.Bytes
+    /// No path was given: the place the other machine starts in.
+    at_home: bool
+}
+
+/// None for what is no address with a host.
+pub fn Address.of(text: [u8]) -> Option<Address> {
+    let at = find_bytes(text, "://") ?? return .None
+    if at == 0 || at > 16 { return .None }
+    let rest = text[at + 3..text.len]
+    let slash = std.bytes.find_byte(rest, 0, rest.len, '/')
+    let who = rest[0..slash]
+    let path = if slash < rest.len { bytes_of(rest[slash..rest.len]) } else { bytes_of("/") }
+    while path.len() > 1 && path.view_of()[path.len() - 1] == '/' { path.truncate(path.len() - 1) }
+    let user = ""
+    let host = who
+    for i in 0..who.len { if who[i] == '@' {
+        user = text_of(who[0..i])
+        host = who[i + 1..who.len]
+    } }
+    let port: u64 = 0
+    // (an IPv6 address stands in brackets and has colons of its own)
+    let colon = host.len
+    for i in 0..host.len { if host[i] == ':' { colon = i } else if host[i] == ']' { colon = host.len } }
+    if colon < host.len {
+        port = whole_number(text_of(host[colon + 1..host.len]))
+        host = host[0..colon]
+    }
+    if host.len > 2 && host[0] == '[' && host[host.len - 1] == ']' { host = host[1..host.len - 1] }
+    // (a name that starts with a dash would be an option of ssh)
+    if host.len == 0 || host[0] == '-' || user.starts_with("-") || port > 65535 { return .None }
+    for b in host { if b <= ' ' || b == 127 { return .None } }
+    .Some(Address { scheme: std.text.lower(text_of(text[0..at])), user, host: text_of(host), port, path, at_home: slash == rest.len })
+}
+
+/// The address without its path.
+pub fn Address.base(a: Address) -> str {
+    let host = if a.host.contains(":") { "[${a.host}]" } else { a.host.clone() }
+    "${a.scheme}://${if a.user != "" { "${a.user}@" } else { "" }}$host${if a.port > 0 { ":${a.port}" } else { "" }}"
+}
+
+/// Whether a path of the window lies on another machine.
+pub fn is_remote(path: [u8]) -> bool { starts_with(path, "sftp://") }
+
+/// Where the path of an address begins: what comes before it has no folder above.
+pub fn root_len(path: [u8]) -> u64 {
+    if !is_remote(path) { return std.num.max(top_len(path), 1) }
+    std.num.min(std.bytes.find_byte(path, 7, path.len, '/') + 1, path.len)
+}
+
+/// The address of a path of the window that lies on another machine.
+pub fn address_at(path: [u8]) -> Address fails { NetFault } { Address.of(path) ?? fail NetFault.Said { text: "This is no address" } }
+
+/// What stands in the folder at an address, and the address with its path spelled out.
+pub fn net_list(url: [u8], secret: str) -> (std.bytes.Bytes, Listing) needs { NetNeeds } fails { NetFault } {
+    let to = address_at(url)?
+    let s = Sftp.open(to, secret)?
+    try {
+        let path = s.real_path(if to.at_home { bytes_of(".") } else { to.path.clone() })?
+        let l = s.list(path)?
+        (move s).hang_up()
+        let full = bytes_of(to.base())
+        full.push_bytes(path)
+        (full, move l)
+    } catch { f => {
+        (move s).hang_up()
+        fail f
+    } }
+}
+
+pub enum NetWork {
+    /// To a folder here.
+    Fetch { folder: std.bytes.Bytes }
+    /// From here to the folder of the address.
+    Send { paths: Vec<std.bytes.Bytes> }
+    Remove
+    MakeFolder
+    Rename { to: str }
+}
+
+/// Does one thing with an item of another machine, or with several of one machine.
+pub fn net_work(urls: Vec<std.bytes.Bytes>, work: NetWork, secret: str, progress: Progress) -> Outcome needs { NetNeeds, std.tasks.Tasks } {
+    let out = Outcome.new()
+    if urls.is_empty() { return out }
+    let s = try { Sftp.open(address_at(urls[0])?, secret)? } catch { f => {
+        out.failures.push(Failure { path: urls[0].clone(), code: if f is .Denied { std.os.EACCES } else { std.os.EIO }, why: f.text() })
+        return out
+    } }
+    for u in urls {
+        let at = Address.of(u) ?? continue
+        match work {
+            .Send { paths } => for p in paths {
+                let to = child_path(at.path, leaf_of(p))
+                note_net(mut out, p, child_path(u, leaf_of(p)), try s.send_all(p, to, progress))
+            }
+            .Fetch { folder } => {
+                let to = free_path(folder, leaf_of(at.path))
+                note_net(mut out, u, to, try s.fetch_all(at.path, to, progress))
+            }
+            .Remove => note_net(mut out, u, u, try s.remove(at.path, progress))
+            .MakeFolder => note_net(mut out, u, u, try s.make_folder(at.path))
+            .Rename { to } => {
+                let there = child_path(parent_of(at.path), to)
+                note_net(mut out, u, child_path(parent_of(u), to), try s.rename(at.path, there))
+            }
+        }
+        if out.cancelled { break }
+    }
+    (move s).hang_up()
+    out
+}
+
+fn note_net(mut out: Outcome, from: [u8], to: [u8], did: Result<(), NetFault>) {
+    match did {
+        .Ok(_) => out.done.push(Moved { from: bytes_of(from), to: bytes_of(to) })
+        .Err(f) => if f is .Stopped { out.cancelled = true } else { out.failures.push(Failure { path: bytes_of(from), code: std.os.EIO, why: f.text() }) }
+    }
+}
+
+/// A path in a folder that nothing stands at: the name, or the name with a number.
+pub fn free_path(folder: [u8], name: [u8]) -> std.bytes.Bytes needs { std.os.Libc } {
+    let n: u64 = 0
+    loop {
+        let p = child_path(folder, if n == 0 { bytes_of(name) } else { numbered_name(name, false, n) })
+        if look_at(p) is .None { return p }
+        n += 1
+    }
+}
+
+/// Mounts what the desktop's network folders (GVfs) can: smb, ftp, ftps, dav, davs, nfs, mtp, google-drive. Returns where it appears here.
+pub fn mount_place(url: str, user: str, secret: str) -> std.bytes.Bytes needs { std.sys.Process } fails { NetFault } {
+    if mounted_at(url) is .Some(p) { return p }
+    let c = std.sys.command("gio")
+    std.sys.arg(mut c, "mount")
+    if user == "" && secret == "" { std.sys.arg(mut c, "-a") }
+    std.sys.arg(mut c, "--")
+    std.sys.arg(mut c, url)
+    c.timeout_ns = 60000000000
+    let o = std.sys.SpawnOptions.piped()
+    o.stderr = std.sys.Stream.MergeStdout
+    let child = try { std.sys.spawn_io(c, o)? } catch { std.sys.IoError { .. } => fail NetFault.Said { text: "gio is not installed" } }
+    let said = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    let asked = false
+    loop {
+        let n = try { child.read_stdout_within(mut said, 45000000000)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        let tail = std.text.lower(text_of(said.view_of()[seen..said.len()]))
+        // (it asks one after another and waits: user, domain, password)
+        let answer: Option<str> = if tail.contains("password") {
+            asked = true
+            Option.Some("$secret\n")
+        } else if tail.contains("user") { .Some("$user\n") } else if tail.contains("domain") || tail.contains("workgroup") { .Some("\n") } else { Option.None }
+        if answer is .Some(a) {
+            seen = said.len()
+            if (try child.write_all(a)) is .Err(_) { break }
+        }
+    }
+    (move child).abort()
+    if mounted_at(url) is .Some(p) { return p }
+    if asked { fail NetFault.Denied }
+    let last = "The place could not be opened"
+    for l in text_of(said).lines() { if l.trim() != "" { last = l.trim().clone() } }
+    fail NetFault.Said { text: last }
+}
+
+fn mounted_at(url: str) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let out = run_tool("env", ["LC_ALL=C", "gio", "info", "-a", "standard::name", "--", "$url"], 65536, 10) ?? return .None
+    for l in text_of(out).lines() { if l.starts_with("local path: ") { return .Some(bytes_of(l[12..l.len()])) } }
+    .None
+}

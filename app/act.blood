@@ -1,0 +1,1088 @@
+/// What each click and key does.
+namespace opah
+
+bundle ActNeeds = { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, LocaleSys, FilesSys, Collation, Words, ui.WindowHost, ui.WindowFrame }
+
+pub fn body_id() -> ui.Id { ui.key("root").child("main").child("body") }
+pub fn list_id(pane: u64) -> ui.Id { body_id().child("card").child("mid").child("pane$pane").child("list") }
+
+const TICK_MS: i64 = 40
+/// How often the window is drawn anew with nothing else to do: "5 min ago" becomes 6, the desktop may have another wallpaper.
+const WATCH_MS: i64 = 20000
+const NOTE_NS: u64 = 6000000000
+
+pub fn App.open(path: [u8], w: f32, h: f32) -> App needs { ActNeeds } {
+    let settings = Settings.load()
+    let last = last_look()
+    let first = Tab.at(path)
+    first.grid = settings.grid
+    let a = App {
+        panes: [Pane { tabs: [first], at: 0 }], active: 0, places: find_places(settings), clip: Clip { paths: [], cut: false }, undo: [], dialog: .None, typed: "", way: 0, typed2: ""
+        renames: [], names: [], menu: .None, settings, note: "", note_bad: false, note_until: 0, note_timed: 0, watched_ms: 0, busy: "", at: (0, 0, 0, 0), preview: .Nothing, preview_of: std.bytes.Bytes.new()
+        seen: Seen { picture: .None, facts: [], lines: [], language: "", note: "", pages: 0, plays: 0 }, picture: .None, page: 1, sums: .None, playing: false, thumbs: std.Map.new(), thumbs_out: 0
+        tags: Tags.load(data_folder()), secrets: std.Map.new(), locked: 0, again: .None, typed3: "", past: [], tasks: false, system_look: last ?? (1u8, 2u64), folder_sizes: std.Map.new()
+        icons: [], letters: "", letters_ns: 0, drag: .None, path_edit: .None, now_ms: std.time.wall_ns() / 1000000, width: w, height: h, ticking: false, began: false, bare: false, on_bar: false, jobs_out: [], done_in: [], fresh: false, stop: false, running: 0, folder_ms: 0
+        choice: 0, play_ms: 0, play_run: 0, stop_play: false, comparing: false, recent: [], wanted: "", desk: false, wall: .None
+    }
+    // (what the desktop looks like is asked of another program, which takes longer than the window: it looks as last time until then)
+    if last is .None { a.system_look = desktop_look()
+        keep_look(a.system_look)
+    } else { a.jobs_out.push((.Look, .SystemLook)) }
+    a
+}
+
+/// Fills the first tab: with `ready` if the folder has been read already.
+pub fn App.begin(mut a: App, move ready: Option<Tab>) needs { ActNeeds } {
+    match move ready {
+        .Some(t) => {
+            let grid = a.panes[0].tabs[0].grid
+            a.panes[0].tabs[0] = move t
+            a.panes[0].tabs[0].grid = grid
+        }
+        .None => a.read(0, false)
+    }
+}
+
+/// The password that was given for an archive or another machine in this window.
+fn App.secret_for(a: App, path: [u8]) -> str {
+    if is_remote(path) { return if Address.of(path) is .Some(to) { a.secrets.get_cloned(to.base()) ?? "" } else { "" } }
+    a.secrets.get_cloned(text_of(path)) ?? ""
+}
+
+/// Reads the folder of a pane's tab. `keep`: it is the folder that was there, only newer.
+fn App.read(mut a: App, pane: u64, keep: bool) needs { ActNeeds } {
+    let hidden = a.settings.hidden
+    let t = std.perf.now_ns()
+    let at = a.panes[pane].at
+    let path = a.panes[pane].tabs[at].path.clone()
+    match a.panes[pane].tabs[at].showing {
+        .Found | .Settings => return
+        .Home => {
+            a.recent = recent_files()
+            return
+        }
+        .Tagged => {
+            let l = Listing.new()
+            for p in a.tags.having(a.panes[pane].tabs[at].colour()) { if look_at(p) is .Some(s) {
+                l.push(p, entry_of(s))
+                l.names.push_byte(0)
+            } }
+            a.panes[pane].tabs[at].fill(move l, keep, hidden)
+        }
+        .Remote => {
+            a.panes[pane].tabs[at].waits = true
+            if !keep { a.panes[pane].tabs[at].fill(Listing.new(), false, hidden) }
+            a.jobs_out.push((.Net, .NetList { url: path.clone(), secret: a.secret_for(path) }))
+        }
+        .Trash => {
+            let items: Vec<TrashedItem> = []
+            items = Trash.of_user().list()
+            let l = Listing.new()
+            for i in items {
+                let e = Entry.named()
+                if i.is_dir { e.flags = IS_DIR }
+                e.size = i.size
+                e.modified_ms = deleted_ms(i.deleted)
+                e.created_ms = e.modified_ms
+                l.push(leaf_of(i.original), move e)
+                l.names.push_byte(0)
+            }
+            a.panes[pane].tabs[at].trashed = items
+            a.panes[pane].tabs[at].fill(move l, keep, hidden)
+        }
+        .Folder | .Archive => {
+            if !is_a_folder(path) && split_archive(path) is .Some((archive, inside)) {
+                a.panes[pane].tabs[at].showing = .Archive
+                a.panes[pane].tabs[at].inside = inside.clone()
+                a.panes[pane].tabs[at].stamp = stamp_of(archive)
+                if same_path(a.panes[pane].tabs[at].archive, archive) && !keep && a.panes[pane].tabs[at].packed.len() > 0 {
+                    let l = packed_list(a.panes[pane].tabs[at].packed, inside)
+                    a.panes[pane].tabs[at].fill(move l, false, hidden)
+                } else {
+                    if !keep { a.panes[pane].tabs[at].fill(Listing.new(), false, hidden) }
+                    a.panes[pane].tabs[at].waits = true
+                    a.jobs_out.push((.Look, .Look { path: path.clone(), password: a.secret_for(archive), archive, inside }))
+                }
+                return
+            }
+            a.panes[pane].tabs[at].showing = .Folder
+            a.panes[pane].tabs[at].packed = []
+            let stamp = stamp_of(path)
+            let fault = ""
+            let l = try { read_folder(text_of(path))? } catch { std.os.Errno { code } => {
+                fault = tr(std.os.Errno.message(std.os.Errno { code }))
+                Listing.new()
+            } }
+            a.panes[pane].tabs[at].stamp = stamp
+            a.panes[pane].tabs[at].fault = fault
+            a.panes[pane].tabs[at].fill(move l, keep, hidden)
+        }
+    }
+    a.folder_ms = (std.perf.now_ns() - t) / 1000000
+    if a.comparing { a.compare() }
+}
+
+fn entry_of(s: std.os.StatxBuf) -> Entry {
+    let e = Entry.named()
+    e.mode = s.mode.to_u32()
+    if is_folder(s) { e.flags = IS_DIR } else {
+        e.size = s.size
+        if is_symlink(s) { e.flags = IS_LINK }
+    }
+    e.modified_ms = millis(s.mtime_sec, s.mtime_nsec)
+    e.created_ms = e.modified_ms
+    e
+}
+
+/// Marks what each pane has and the other has not, or has newer.
+fn App.compare(mut a: App) needs { std.os.Libc } {
+    if a.panes.len() != 2 { return }
+    let one: view Tab = a.panes[0].tabs[a.panes[0].at]
+    let two: view Tab = a.panes[1].tabs[a.panes[1].at]
+    let nothing: (Vec<Against>, Vec<Against>) = ([], [])
+    let (first, second) = if one.showing == .Folder && two.showing == .Folder { compare_listings(one.list, one.path, two.list, two.path, false) } else { nothing }
+    a.mark(first, second)
+}
+
+fn App.mark(mut a: App, first: Vec<Against>, second: Vec<Against>) {
+    let (i, k) = (a.panes[0].at, a.panes[1].at)
+    a.panes[0].tabs[i].marks = first.clone()
+    a.panes[1].tabs[k].marks = second.clone()
+}
+
+/// "2026-12-23T14:05:09" in local time, as milliseconds. (The zone of now is taken for all dates: good for sorting and showing.)
+fn deleted_ms(text: str) -> i64 needs { std.sys.Clock } {
+    if text.len() < 19 { return 0 }
+    let at: [i64; 6] = [0i64; 6]
+    let k: u64 = 0
+    for i in 0..19u64 {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' { at[k] = at[k] * 10 + (b - '0').to_i64() } else if k < 5 { k += 1 }
+    }
+    let days = days_from_civil(at[0], at[1], at[2])
+    let as_utc = (days * 86400 + at[3] * 3600 + at[4] * 60 + at[5]) * 1000
+    let shown = local_text(as_utc, "%Y-%m-%dT%H:%M:%S")
+    // what the clock shows for that instant is off by the zone; take it back
+    if shown.len() < 19 { return as_utc }
+    let hours = (shown.byte(11) - '0').to_i64() * 10 + (shown.byte(12) - '0').to_i64() - at[3]
+    let minutes = (shown.byte(14) - '0').to_i64() * 10 + (shown.byte(15) - '0').to_i64() - at[4]
+    let off = hours * 60 + minutes
+    if off > 840 { off -= 1440 } else if off < -720 { off += 1440 }
+    as_utc - off * 60000
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y }
+    let era = y / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+/// Shows another folder in the active tab.
+fn App.go(mut a: App, path: [u8]) needs { ActNeeds } {
+    if a.desk { return a.run_self(text_of(path)) }
+    let to = bytes_of(path)
+    let pane = a.active
+    let at = a.panes[pane].at
+    let came_from = a.panes[pane].tabs[at].path.clone()
+    let was = a.panes[pane].tabs[at].showing
+    if was != .Found && !same_path(came_from, to) { a.panes[pane].tabs[at].back.push(came_from.clone()) }
+    a.panes[pane].tabs[at].ahead.clear()
+    a.show(to, showing_of(path))
+    // up from a folder: it is the one to see
+    if (was == .Folder || was == .Archive || was == .Remote) && to.len() > 0 && lies_in(came_from, path) && came_from.len() > to.len() {
+        let from = if to.len() == 1 { 1 } else { to.len() + 1 }
+        let rest = came_from.view_of()[from..came_from.len()]
+        a.pick_named(text_of(rest[0..std.bytes.find_byte(rest, 0, rest.len(), '/')]))
+    }
+}
+
+fn App.show(mut a: App, path: std.bytes.Bytes, showing: Showing) needs { ActNeeds } {
+    let pane = a.active
+    let at = a.panes[pane].at
+    a.panes[pane].tabs[at].turn_to(path, showing)
+    a.path_edit = .None
+    a.read(pane, false)
+}
+
+/// Scrolls so that the cursor is in sight.
+fn App.reveal(mut a: App) {
+    let pane = a.active
+    let at = a.panes[pane].at
+    let t: view Tab = a.panes[pane].tabs[at]
+    let row_h = a.line_h(t)
+    let top = a.line_of(t, t.cursor).to_f32() * row_h
+    let h = a.list_h(t)
+    let to = t.scroll
+    if top < to { to = top }
+    if top + row_h > to + h { to = top + row_h - h }
+    a.scroll(pane, to)
+}
+
+fn App.scroll(mut a: App, pane: u64, to: f32) {
+    let at = a.panes[pane].at
+    let most = std.num.max(0.0f32, a.content_h(a.panes[pane].tabs[at]) - a.list_h(a.panes[pane].tabs[at]))
+    a.panes[pane].tabs[at].scroll = std.f32.clamp(to, 0.0, most)
+}
+
+/// The window has another size.
+pub fn App.fit(mut a: App, w: f32, h: f32) {
+    if w == a.width && h == a.height { return }
+    a.width = w
+    a.height = h
+    for p in 0..a.panes.len() { a.scroll(p, a.panes[p].tabs[a.panes[p].at].scroll) }
+}
+
+fn App.tell(mut a: App, text: str, bad: bool) {
+    a.note = text.clone()
+    a.note_bad = bad
+    a.note_until = std.perf.now_ns() + NOTE_NS
+}
+
+/// Something is finished: it is told, and stays in the list of tasks.
+fn App.note_down(mut a: App, text: str, bad: bool) {
+    a.tell(text, bad)
+    a.past.push(Past { text: text.clone(), bad, at_ms: a.now_ms })
+    if a.past.len() > 50 { let _ = a.past.remove(0) ?? Past { text: "", bad, at_ms: 0 } }
+}
+
+fn App.start(mut a: App, what: str, move job: Job, mut cmds: ui.Cmds<Msg>) needs { Words } {
+    if a.running == 0 {
+        a.fresh = true
+        a.at = (0, 0, 0, 0)
+    }
+    a.running += 1
+    a.busy = tr(what)
+    a.jobs_out.push((.Long, move job))
+    a.tick(mut cmds)
+}
+
+fn App.tick(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.ticking { return }
+    a.ticking = true
+    cmds.after(std.time.millis(TICK_MS), .Tick)
+}
+
+/// Whether an answer is still on its way.
+fn App.waits(a: App) -> bool {
+    if a.running > 0 || a.preview is .Waiting || a.playing || a.thumbs_out > 0 { return true }
+    for p in a.panes { if p.tabs[p.at].waits { return true } }
+    for path in a.folder_sizes.keys() { if (a.folder_sizes.get(path) ?? 0) == SIZE_WAITS { return true } }
+    false
+}
+
+/// Stands for the size of a folder that is being measured.
+pub const SIZE_WAITS: u64 = 18446744073709551615
+
+/// Asks for a preview of the picked item, if it is another one than before.
+fn App.look_at_picked(mut a: App, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    if !a.settings.preview { return }
+    let path = std.bytes.Bytes.new()
+    let t: view Tab = a.tab()
+    if t.showing != .Trash && t.showing != .Remote && t.single() is .Some(i) { if !t.list.entries[i].is_dir() { path = t.path_of(i) } }
+    if same_path(path, a.preview_of) { return }
+    a.forget_preview(mut sh)
+    a.preview_of = path.clone()
+    if path.is_empty() { return }
+    a.preview = .Waiting
+    let t: view Tab = a.tab()
+    let job: Job = if t.showing == .Archive {
+        let name = text_of(leaf_of(path))
+        .PeekPacked { path, archive: t.archive.clone(), item: if t.inside == "" { name } else { "${t.inside}/$name" }, password: a.secret_for(t.archive) }
+    } else { .Peek { path, page: 1 } }
+    a.jobs_out.push((.Look, move job))
+    a.tick(mut cmds)
+}
+
+fn App.forget_preview(mut a: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    if a.picture is .Some((id, _, _)) { sh.release_image(id) }
+    a.picture = .None
+    a.preview = .Nothing
+    a.page = 1
+    a.sums = .None
+    if a.playing { a.stop_play = true }
+    a.playing = false
+    a.play_ms = 0
+    a.preview_of = std.bytes.Bytes.new()
+}
+
+/// How many pictures of files are drawn at the same time, and how many stay in memory.
+const THUMBS_AT_ONCE: u64 = 24
+const THUMBS_KEPT: u64 = 400
+
+/// Asks for the pictures of the files in sight.
+fn App.ask_thumbs(mut a: App, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    if !a.settings.thumbs { return }
+    let wanted: Vec<(std.bytes.Bytes, str)> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    for p in 0..a.panes.len() {
+        let t: view Tab = a.panes[p].tabs[a.panes[p].at]
+        if !t.grid || t.showing != .Folder && t.showing != .Found && t.showing != .Tagged { continue }
+        let columns = a.columns(t)
+        let first = if a.desk { 0 } else { whole(t.scroll / a.line_h(t)) * columns }
+        let end = if a.desk { t.rows.len() } else { std.num.min(first + (whole(a.list_h(t) / a.line_h(t)) + 2) * columns, t.rows.len()) }
+        for row in first..end {
+            let i = t.rows[row].to_u64()
+            if t.list.entries[i].is_dir() { continue }
+            let path = t.path_of(i)
+            if !has_thumb(ext_of(path)) { continue }
+            let key = thumb_key(path, t.list.entries[i])
+            seen.insert(key.clone(), true)
+            if !a.thumbs.contains(key) { wanted.push((path, key)) }
+        }
+    }
+    for (path, key) in wanted {
+        if a.thumbs_out >= THUMBS_AT_ONCE { break }
+        a.thumbs_out += 1
+        a.thumbs.insert(key.clone(), .Waiting)
+        a.jobs_out.push((.Thumb, .Thumb { path: path.clone(), key: key.clone() }))
+    }
+    if a.thumbs.len() > THUMBS_KEPT + seen.len() {
+        for key in a.thumbs.keys() {
+            if seen.contains(key) || a.thumbs.get_cloned(key) is .Some(.Waiting) { continue }
+            if a.thumbs.get_cloned(key) is .Some(.Ready { id, .. }) { sh.release_image(id) }
+            let _ = a.thumbs.remove(key)
+        }
+    }
+    if a.thumbs_out > 0 { a.tick(mut cmds) }
+}
+
+/// Reads the folders on the screen that have changed.
+fn App.look_again(mut a: App) needs { ActNeeds } {
+    // (while an operation writes, a folder changes all the time: it is read when that is done)
+    if a.running > 0 { return }
+    a.watched_ms = a.now_ms
+    for p in 0..a.panes.len() { if a.panes[p].watched() is .Some((path, stamp)) { if stamp_of(path) != stamp { a.read(p, true) } } }
+}
+
+/// The folder or archive a pane shows and its last change.
+fn Pane.watched(p: Pane) -> Option<(std.bytes.Bytes, i64)> {
+    let t: view Tab = p.tabs[p.at]
+    if t.showing == .Folder { .Some((t.path.clone(), t.stamp)) } else if t.showing == .Archive && !t.waits { .Some((t.archive.clone(), t.stamp)) } else { .None }
+}
+
+/// What [[run_and_watch]] looks at: nothing while an operation writes.
+pub fn App.on_screen(a: App) -> Vec<(std.bytes.Bytes, i64)> {
+    let out: Vec<(std.bytes.Bytes, i64)> = []
+    if a.running == 0 { for p in a.panes { if p.watched() is .Some(w) { out.push(w) } } }
+    out
+}
+
+pub fn App.act(mut a: App, move msg: Msg, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    let pane = a.active
+    a.now_ms = std.time.wall_ns() / 1000000
+    if a.note != "" && std.perf.now_ns() > a.note_until { a.note = "" }
+    // (while work goes on, messages come all the time; the rest is up to [[run_and_watch]])
+    if msg is .Nudge || a.now_ms - a.watched_ms > 1000 { a.look_again() }
+    match move msg {
+        .Dock { .. } => {}
+        .Nudge => if a.done_in.len() > 0 { a.take_results(mut sh, mut cmds) }
+        .Tick => {
+            a.ticking = false
+            a.take_results(mut sh, mut cmds)
+        }
+        .Watch => {
+            if !a.began {
+                cmds.focus(list_id(a.active))
+                let _ = sh.set_theme(if a.look().dark { .Dark } else { .Light })
+            }
+            a.began = true
+            if a.done_in.len() > 0 { a.take_results(mut sh, mut cmds) }
+            if a.desk {
+                // (the wallpaper may be another one now)
+                a.jobs_out.push((.Look, .Wall { known: if a.wall is .Some((_, file)) { file.clone() } else { "" }, w: a.width, h: a.height }))
+                a.tick(mut cmds)
+            }
+            cmds.after(std.time.millis(WATCH_MS), .Watch)
+        }
+        .Do { act } => {
+            a.do_act(act, mut sh, mut cmds)
+            // (a pressed button keeps the keys: give them back to the listing)
+            let typing = match act { .Find | .PathEdit | .Rename | .NewFolder | .NewFile | .Search | .Palette | .Connect | .Pack => true, _ => false }
+            if a.dialog is .None && !typing { cmds.focus(list_id(a.active)) }
+        }
+        .Step { by, spans } => {
+            let at = a.panes[pane].at
+            let n = a.panes[pane].tabs[at].rows.len().to_i64()
+            if n > 0 {
+                let columns = a.columns(a.panes[pane].tabs[at]).to_i64()
+                let lines = a.lines(a.panes[pane].tabs[at]).to_i64()
+                let step = if a.desk { if by == 2 || by == -2 { by / 2 } else { by * lines } } else if by == 2 || by == -2 { by / 2 * columns } else { by }
+                if by == 1 || by == -1 { if columns == 1 { return } }
+                let from = a.panes[pane].tabs[at].cursor.to_i64()
+                let to = if a.panes[pane].tabs[at].picks == 0 && from == 0 { 0 } else { std.num.min(std.num.max(from + step, 0), n - 1) }
+                a.panes[pane].tabs[at].click(to.to_u64(), false, spans)
+                a.reveal()
+            }
+        }
+        .Down { pane: on, x, y, at_x, at_y, clicks, right, adds, spans } => a.press(on, x, y, at_x, at_y, clicks, right, adds, spans, mut sh, mut cmds)
+        .Drags { x, y } => if a.drag is .Some(d) {
+            let far = (x - d.from_x) * (x - d.from_x) + (y - d.from_y) * (y - d.from_y) > 36.0
+            a.drag = .Some(Drag { x, y, moving: d.moving || far, ..d })
+        }
+        .Release { x, y, copies } => if a.drag is .Some(d) {
+            a.drag = .None
+            let at = a.panes[d.pane].at
+            if d.moving {
+                // (over a tag: the items get its colour)
+                if a.tag_under(x, y) is .Some(k) { a.colour_picked(k) } else if a.drop_folder(x, y) is .Some(to) { a.put(a.tab().picked_paths(), to, if copies { .Copy } else { .Move }, mut cmds) }
+            } else if d.alone { a.panes[d.pane].tabs[at].click(d.row, false, false) }
+        }
+        .Wheel { pane: on, dy, zooms } => {
+            let at = a.panes[on].at
+            if zooms && a.panes[on].tabs[at].grid { a.zoom(if dy < 0.0 { 1.12 } else { 0.892857 }) } else { a.scroll(on, a.panes[on].tabs[at].scroll + dy) }
+        }
+        .Grab { edge } => sh.grab(edge)
+        .Seek { part } => {
+            if a.playing { a.stop_play = true }
+            a.playing = false
+            a.play_ms = (std.f32.clamp(part, 0.0, 0.99) * (a.seen.plays * 1000).to_f32()).to_u64()
+            a.play()
+        }
+        .BarUp => a.on_bar = false
+        .Bar { pane: on, ratio } => {
+            a.on_bar = true
+            let at = a.panes[on].at
+            let t: view Tab = a.panes[on].tabs[at]
+            let to = ratio * a.content_h(t) - a.list_h(t) / 2.0
+            a.scroll(on, to)
+        }
+        .Letter { text } => {
+            let now = std.perf.now_ns()
+            if now - a.letters_ns > 900000000 { a.letters = "" }
+            a.letters_ns = now
+            a.letters.push(text)
+            let at = a.panes[pane].at
+            let wanted = folded_text(a.letters, .Search)
+            let t: view Tab = a.panes[pane].tabs[at]
+            let n = t.rows.len()
+            let found: Option<u64> = .None
+            for k in 0..n {
+                // (the first letter moves on from the cursor, more letters stay on it)
+                let row = (t.cursor + k + (if a.letters.len() == text.len() && t.picks > 0 { 1 } else { 0 })) % n
+                if folded_text(t.list.name(t.rows[row].to_u64()), .Search).starts_with(wanted) {
+                    found = .Some(row)
+                    break
+                }
+            }
+            if found is .Some(row) {
+                a.panes[pane].tabs[at].click(row, false, false)
+                a.reveal()
+            }
+        }
+        .Sort { pane: on, key } => {
+            a.active = on
+            let at = a.panes[on].at
+            a.panes[on].tabs[at].spec = a.panes[on].tabs[at].spec.toggled(key)
+            a.panes[on].tabs[at].arrange(a.settings.hidden)
+        }
+        .SortBy { key } => {
+            a.menu = .None
+            let at = a.panes[pane].at
+            a.panes[pane].tabs[at].spec = a.panes[pane].tabs[at].spec.toggled(key)
+            a.panes[pane].tabs[at].arrange(a.settings.hidden)
+        }
+        .Crumb { pane: on, len } => {
+            a.active = on
+            let path = bytes_of(a.tab().path.view_of()[0..len])
+            a.go(path)
+        }
+        .Place { at } => {
+            let path = a.places[at].path.clone()
+            a.go(path)
+            cmds.focus(list_id(a.active))
+        }
+        .Go { path } => {
+            a.dialog = .None
+            a.go_or_open(path)
+            cmds.focus(list_id(a.active))
+        }
+        .PlaceMenu { at, x, y } => a.menu = .Some(Menu { x, y, kind: .Place, place: at })
+        .Menu { kind, x, y, place } => {
+            let same = if a.menu is .Some(m) { m.kind == kind } else { false }
+            a.menu = if same { .None } else { .Some(Menu { x, y, kind, place }) }
+        }
+        .Fold { group } => {
+            a.settings.folded = a.settings.folded ^ group.bit()
+            a.settings.save()
+        }
+        .Set { what, to } => a.set(what, to, mut sh)
+        .Language { to } => {
+            a.settings.language = to.clone()
+            a.settings.save()
+            Words.speak(if to == "" { system_language() } else { to })
+            a.places = find_places(a.settings)
+        }
+        .Tag { colour } => {
+            a.menu = .None
+            a.colour_picked(colour)
+        }
+        .Convert { to } => {
+            a.menu = .None
+            let paths = a.tab().picked_paths()
+            if paths.len() > 0 { a.start("Converting", .Convert { paths, to }, mut cmds) }
+        }
+        .Choose { at } => {
+            a.choice = at
+            a.answer(.KeepBoth, mut sh, mut cmds)
+        }
+        .Point { at } => a.choice = std.num.min(at, std.num.max(a.palette_items().len(), 1) - 1)
+        .PickTab { pane: on, at } => {
+            a.active = on
+            a.panes[on].at = at
+            a.path_edit = .None
+            if !a.panes[on].tabs[at].waits { a.read(on, true) }
+        }
+        .ShutTab { pane: on, at } => a.shut_tab(on, at, mut cmds)
+        .Filter { pane: on, text } => {
+            let at = a.panes[on].at
+            a.panes[on].tabs[at].filter = text
+            a.panes[on].tabs[at].arrange(a.settings.hidden)
+            a.panes[on].tabs[at].cursor = 0
+            a.scroll(on, 0.0)
+        }
+        .Type { text } => {
+            if a.tab().showing == .Settings && a.dialog is .None { a.wanted = text } else {
+                a.note = ""
+                a.typed = text
+                a.choice = 0
+                a.name_all()
+            }
+        }
+        .Type2 { text } => {
+            a.typed2 = text
+            a.name_all()
+        }
+        .Type3 { text } => a.typed3 = unveiled(a.typed3, text)
+        .Way { to } => {
+            a.way = to
+            if a.dialog is .RenameMany { if to == 1 { a.typed = "" } else if to == 0 { a.typed = "{name}_{n:02}" } }
+            a.name_all()
+        }
+        .TypePath { text } => a.path_edit = .Some(text)
+        .Yes => a.answer(.KeepBoth, mut sh, mut cmds)
+        .Answer { how } => a.answer(how, mut sh, mut cmds)
+        .No => {
+            a.note = ""
+            a.typed3 = ""
+            a.dialog = .None
+            cmds.focus(list_id(pane))
+        }
+    }
+    a.look_at_picked(mut sh, mut cmds)
+    a.ask_thumbs(mut sh, mut cmds)
+    if a.jobs_out.len() > 0 || a.waits() { a.tick(mut cmds) }
+}
+
+/// What a box shows for a password.
+pub fn veiled(secret: str) -> str {
+    let out = ""
+    for _ in 0..std.text.str_width(secret) { out.push("•") }
+    out
+}
+
+/// The password after an edit of the veiled text: dots stand for what was there, other letters are new.
+pub fn unveiled(old: str, shown: str) -> str {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < old.len() {
+        let end = i + 1
+        while end < old.len() && old.byte(end) & 0xC0 == 0x80 { end += 1 }
+        kept.push(old[i..end].clone())
+        i = end
+    }
+    let dots: u64 = 0
+    let before: u64 = 0
+    let fresh = ""
+    i = 0
+    while i < shown.len() {
+        let end = i + 1
+        while end < shown.len() && shown.byte(end) & 0xC0 == 0x80 { end += 1 }
+        if shown[i..end] == "•" {
+            dots += 1
+            if fresh == "" { before += 1 }
+        } else { fresh.push(shown[i..end]) }
+        i = end
+    }
+    let after = dots - before
+    let out = ""
+    for k in 0..std.num.min(before, kept.len()) { out.push(kept[k]) }
+    out.push(fresh)
+    for k in kept.len() - std.num.min(after, kept.len())..kept.len() { out.push(kept[k]) }
+    out
+}
+
+/// A press on the listing.
+fn App.press(mut a: App, on: u64, x: f32, y: f32, at_x: f32, at_y: f32, clicks: u32, right: bool, adds: bool, spans: bool, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    a.active = on
+    a.menu = .None
+    a.path_edit = .None
+    let at = a.panes[on].at
+    let row = a.row_at(a.panes[on].tabs[at], x, y)
+    let places = a.panes[on].tabs[at].rows.len()
+    let picked = if row is .Some(r) { a.panes[on].tabs[at].picked[a.panes[on].tabs[at].rows[r].to_u64()] } else { false }
+    if right {
+        if !picked { a.panes[on].tabs[at].click(row ?? places, false, false) }
+        a.menu = .Some(Menu { x: at_x, y: at_y, kind: .Context, place: 0 })
+        return
+    }
+    if row is .Some(r) {
+        // (a press on the size of a folder measures it)
+        let t: view Tab = a.panes[on].tabs[at]
+        let i = t.rows[r].to_u64()
+        let c = columns_of(a.pane_w())
+        if !t.grid && t.showing == .Folder && t.list.entries[i].is_dir() && c.size > 0.0 && x > a.pane_w() - c.size - 20.0 {
+            let path = text_of(t.path_of(i))
+            if !a.folder_sizes.contains(path) {
+                a.folder_sizes.insert(path.clone(), SIZE_WAITS)
+                a.jobs_out.push((.Look, .FolderSize { path: bytes_of(path) }))
+            }
+            return
+        }
+    }
+    if clicks == 2 && row is .Some(_) && !adds && !spans { return a.do_act(.Open, mut sh, mut cmds) }
+    let waits = picked && !adds && !spans
+    if !waits { a.panes[on].tabs[at].click(row ?? places, adds, spans) }
+    if row is .Some(r) { a.drag = .Some(Drag { from_x: at_x, from_y: at_y, x: at_x, y: at_y, moving: false, pane: on, row: r, alone: waits }) }
+}
+
+fn App.zoom(mut a: App, by: f32) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    a.settings.tile = std.f32.clamp(a.settings.tile * by, TILE_LEAST, TILE_MOST)
+    a.settings.save()
+    for p in 0..a.panes.len() { a.scroll(p, a.panes[p].tabs[a.panes[p].at].scroll) }
+}
+
+/// Gives the picked items a colour, or takes it from them.
+fn App.colour_picked(mut a: App, colour: u64) needs { ActNeeds } {
+    let t: view Tab = a.tab()
+    if t.showing != .Folder && t.showing != .Found && t.showing != .Tagged { return }
+    let paths = t.picked_paths()
+    if paths.is_empty() { return }
+    a.tags.toggle(paths, colour)
+    a.tags.save()
+    if a.tab().showing == .Tagged { a.read(a.active, true) }
+}
+
+fn App.set(mut a: App, what: Setting, to: u64, mut sh: ui.Window) needs { ActNeeds } {
+    match what {
+        .Theme => a.settings.theme = to
+        .Accent => a.settings.accent = to
+        .Hidden => a.settings.hidden = !a.settings.hidden
+        .Preview => a.settings.preview = !a.settings.preview
+        .Relative => a.settings.relative = !a.settings.relative
+        .Grid => a.settings.grid = !a.settings.grid
+        .Thumbs => a.settings.thumbs = !a.settings.thumbs
+        .Ask => a.settings.ask = !a.settings.ask
+        .Side => a.settings.side = !a.settings.side
+        .Tile => a.settings.tile = std.f32.clamp(to.to_f32(), TILE_LEAST, TILE_MOST)
+    }
+    a.settings.save()
+    if what == .Theme { let _ = sh.set_theme(if a.look().dark { .Dark } else { .Light }) }
+    if what == .Hidden { a.read_all() }
+}
+
+fn App.shut_tab(mut a: App, pane: u64, at: u64, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    if a.panes[pane].tabs.len() == 1 {
+        if a.panes.len() == 1 {
+            cmds.quit()
+            return
+        }
+        let _ = a.panes.remove(pane) ?? Pane { tabs: [], at: 0 }
+        a.active = 0
+        a.comparing = false
+        return
+    }
+    let _ = a.panes[pane].tabs.remove(at) ?? Tab.at("home:")
+    if a.panes[pane].at >= a.panes[pane].tabs.len() || a.panes[pane].at > at { a.panes[pane].at = std.num.max(a.panes[pane].at, 1) - 1 }
+    a.read(pane, true)
+}
+
+/// The place of the sidebar at a point of the window.
+fn App.place_under(a: App, x: f32, y: f32) -> Option<u64> {
+    if !a.settings.side || x >= SIDE_W { return .None }
+    for r in a.side_rows() { if !r.is_head && y >= r.y && y < r.y + r.h { return .Some(r.place) } }
+    .None
+}
+
+fn App.tag_under(a: App, x: f32, y: f32) -> Option<u64> {
+    let i = a.place_under(x, y) ?? return .None
+    if a.places[i].group == .Tags { .Some(whole_number(text_of(a.places[i].path.view_of()[4..5]))) } else { .None }
+}
+
+/// The folder under a point of the window that dragged items would go to.
+fn App.drop_folder(a: App, x: f32, y: f32) -> Option<std.bytes.Bytes> {
+    if x < a.side_w() {
+        let i = a.place_under(x, y) ?? return .None
+        return if a.places[i].group == .Top || a.places[i].group == .Tags { .None } else { .Some(a.places[i].path.clone()) }
+    }
+    let left = x - a.side_w() - 1.0
+    let pane = whole(left / (a.pane_w() + 1.0))
+    if pane >= a.panes.len() { return .None }
+    let t: view Tab = a.panes[pane].tabs[a.panes[pane].at]
+    if t.showing != .Folder && t.showing != .Remote { return .None }
+    if a.row_at(t, left - pane.to_f32() * (a.pane_w() + 1.0), y - a.panes_y() - a.over_list(t)) is .Some(row) {
+        let i = t.rows[row].to_u64()
+        if t.list.entries[i].is_dir() && !(pane == a.active && t.picked[i]) { return .Some(t.path_of(i)) }
+    }
+    if pane != a.active { .Some(t.path.clone()) } else { .None }
+}
+
+/// Copies or moves items to a folder; an empty path is the trash. Items and folder may be on another machine, and items in an archive.
+fn App.put(mut a: App, paths: Vec<std.bytes.Bytes>, to: std.bytes.Bytes, kind: TransferKind, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    if paths.is_empty() { return }
+    let away = is_remote(paths[0])
+    let packed: Option<(std.bytes.Bytes, str)> = if away || look_at(paths[0]) is .Some(_) { Option.None } else { split_archive(paths[0]) }
+    if to.is_empty() {
+        if away || packed is .Some(_) { return a.tell(tr("These items cannot go to the trash"), true) }
+        a.start("Moving to the trash", .Trash { paths: paths.clone() }, mut cmds)
+        return
+    }
+    if away {
+        if is_remote(to) { return a.tell(tr("Copy the items to this computer first"), true) }
+        a.start("Copying", .Net { what: "Copied", urls: paths.clone(), work: .Fetch { folder: to.clone() }, secret: a.secret_for(paths[0]) }, mut cmds)
+        return
+    }
+    if packed is .Some((archive, first)) {
+        if is_remote(to) { return a.tell(tr("Copy the items to this computer first"), true) }
+        let items: Vec<str> = []
+        for p in paths { if p.len() > archive.len() + 1 { items.push(text_of(p.view_of()[archive.len() + 1..p.len()])) } }
+        a.start("Extracting", .Unpack { password: a.secret_for(archive), archive, items, inside: text_of(parent_of(first)), folder: to.clone(), open: false }, mut cmds)
+        return
+    }
+    if is_remote(to) {
+        a.start("Copying", .Net { what: "Copied", urls: [to.clone()], work: .Send { paths: paths.clone() }, secret: a.secret_for(to) }, mut cmds)
+        return
+    }
+    if !is_a_folder(to) { return a.tell(tr("Items cannot go into an archive: pack them anew"), true) }
+    let here = parent_of(paths[0]) == to.view_of()
+    if here && kind == .Move { return }
+    let plan = try { plan_transfer(kind, paths, to)? } catch {
+        PlanRefused.InsideItself => return a.tell(tr("A folder cannot go into itself"), true)
+        PlanRefused.Missing => return a.tell(tr("An item is no longer there"), true)
+    }
+    let what = if kind == .Copy { "Copying" } else { "Moving" }
+    if here { plan.resolve(.KeepBoth) } else if plan.conflicts() > 0 {
+        a.dialog = .Taken { kind, paths: paths.clone(), folder: to.clone(), count: plan.conflicts() }
+        return
+    }
+    a.start(what, .Transfer { plan }, mut cmds)
+}
+
+const PACK_KINDS: [str; 5] = ["zip", "7z", "tar.gz", "tar.xz", "tar.zst"]
+
+/// The answer to the dialog in the middle.
+fn App.answer(mut a: App, how: Conflict, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    let pane = a.active
+    let folder = a.tab().path.clone()
+    let away = a.tab().showing == .Remote
+    match a.dialog.clone() {
+        .None => return
+        .Report { .. } => {}
+        .Delete { paths } => if paths.is_empty() { a.start("Emptying the trash", .EmptyTrash, mut cmds) } else if is_remote(paths[0]) {
+            a.start("Deleting", .Net { what: "Deleted", secret: a.secret_for(paths[0]), urls: paths, work: .Remove }, mut cmds)
+        } else { a.start("Deleting", .Delete { paths }, mut cmds) }
+        .Taken { kind, paths, folder: to, .. } => {
+            let plan = try { plan_transfer(kind, paths, to)? } catch { PlanRefused.InsideItself => return, PlanRefused.Missing => return }
+            plan.resolve(how)
+            a.start(if kind == .Copy { "Copying" } else { "Moving" }, .Transfer { plan }, mut cmds)
+        }
+        .NewFolder | .NewFile => {
+            let name = tidy_name(a.typed)
+            if name_fault(name) is .Some(f) { return a.tell(tr(f.text()), true) }
+            let path = child_path(folder, name)
+            if away { a.start("Creating", .Net { what: "Created", secret: a.secret_for(path), urls: [path], work: .MakeFolder }, mut cmds) } else {
+                let code: i32 = if a.dialog is .NewFolder { mkdir_plain(path) } else if look_at(path) is .Some(_) { std.os.EEXIST } else { try { write_passing(path, std.bytes.Bytes.new())?; 0 } catch { std.os.Errno { code } => code } }
+                if code != 0 { return a.tell("$name: ${tr(std.os.Errno.message(std.os.Errno { code }))}", true) }
+                a.read(pane, true)
+                a.pick_named(name)
+            }
+        }
+        .Rename { old } => {
+            let name = tidy_name(a.typed)
+            if name_fault(name) is .Some(f) { return a.tell(tr(f.text()), true) }
+            if name != old {
+                if away { a.start("Renaming", .Net { what: "Renamed", secret: a.secret_for(folder), urls: [child_path(folder, old)], work: .Rename { to: name.clone() } }, mut cmds) } else { a.apply_renames([old.clone()], [name.clone()]) }
+            }
+            a.pick_named(name)
+        }
+        .RenameMany => {
+            let old: Vec<str> = []
+            let new: Vec<str> = []
+            for i in 0..a.names.len() {
+                match a.names[i] {
+                    .Is { name } => {
+                        old.push(a.renames[i].name.clone())
+                        new.push(name.clone())
+                    }
+                    .Bad { fault } => {
+                        let text = "${a.renames[i].name}: ${tr(fault.text())}"
+                        return a.tell(text, true)
+                    }
+                }
+            }
+            a.apply_renames(old, new)
+        }
+        .Search => {
+            if a.typed.trim() == "" { return }
+            let root = if a.tab().showing == .Folder || a.tab().showing == .Found { folder } else { bytes_of(home_folder()) }
+            a.start("Searching", .Search { root, text: a.typed.clone(), hidden: a.settings.hidden }, mut cmds)
+        }
+        .Password { path } => {
+            let secret = a.typed3.clone()
+            a.typed3 = ""
+            let key = if Address.of(path) is .Some(to) { to.base() } else { text_of(path) }
+            a.secrets.insert(key, secret.clone())
+            match a.locked {
+                1 => {
+                    let job = move a.again
+                    a.again = .None
+                    match job {
+                        .Some(.Extract { path: from, folder: to, password: _ }) => a.start("Extracting", .Extract { path: from, folder: to, password: secret }, mut cmds)
+                        .Some(.Unpack { archive, items, inside, folder: to, password: _, open }) => a.start("Extracting", .Unpack { archive, items, inside, folder: to, password: secret, open }, mut cmds)
+                        _ => {}
+                    }
+                }
+                3 => a.jobs_out.push((.Net, .Mount { url: text_of(path), user: a.typed2.clone(), secret }))
+                _ => a.read(pane, true)
+            }
+        }
+        .Connect => {
+            let url = a.typed.trim().clone()
+            if !url.contains("://") { url = "sftp://$url" }
+            let Some(to) = Address.of(url) else { return a.tell(tr("This is no address of a server"), true) }
+            let secret = a.typed3.clone()
+            a.typed3 = ""
+            if secret != "" { a.secrets.insert(to.base(), secret.clone()) }
+            if is_remote(bytes_of(url)) {
+                if !a.settings.servers.contains(url) { a.settings.servers.push(url.clone()) }
+                a.settings.save()
+                a.places = find_places(a.settings)
+                a.dialog = .None
+                a.go(bytes_of(url))
+            } else {
+                a.running += 1
+                a.busy = tr("Connecting…")
+                a.jobs_out.push((.Net, .Mount { url: url.clone(), user: to.user.clone(), secret }))
+            }
+        }
+        .Pack => {
+            let name = tidy_name(a.typed)
+            if name_fault(name) is .Some(f) { return a.tell(tr(f.text()), true) }
+            let to = free_path(folder, "$name.${PACK_KINDS[a.way.to_u64()]}")
+            let secret = if a.way < 2 { a.typed3.clone() } else { "" }
+            a.typed3 = ""
+            a.start("Compressing", .Pack { paths: a.tab().picked_paths(), to, password: secret }, mut cmds)
+        }
+        .Palette => {
+            let found = a.palette_items()
+            if a.choice >= found.len() { return }
+            let what = found[a.choice].what.clone()
+            a.dialog = .None
+            cmds.focus(list_id(pane))
+            match what {
+                .Act { act } => a.do_act(act, mut sh, mut cmds)
+                .Path { path } => a.go_or_open(path)
+            }
+            return
+        }
+    }
+    a.dialog = .None
+    cmds.focus(list_id(a.active))
+}
+
+fn mkdir_plain(path: [u8]) -> i32 needs { std.os.Libc } { try { std.os.mkdir_bytes(path, 0o777)?; 0 } catch { std.os.Errno { code } => code } }
+
+fn App.apply_renames(mut a: App, old: Vec<str>, new: Vec<str>) needs { ActNeeds } {
+    let out = apply_names(a.tab().path, old, new, Progress.new())
+    if out.failures.len() > 0 {
+        let text = out.failures[0].text()
+        a.note_down(text, true)
+    } else { a.note_down("${tr("Renamed")}: ${items_text(old.len())}", false) }
+    if out.done.len() > 0 {
+        if a.tags.follow(out.done) { a.tags.save() }
+        a.undo.push(.Moves { done: out.done.clone(), what: "rename" })
+    }
+    a.read(a.active, true)
+}
+
+fn App.pick_named(mut a: App, name: str) {
+    let pane = a.active
+    let at = a.panes[pane].at
+    if a.panes[pane].tabs[at].point_at(name) {
+        let row = a.panes[pane].tabs[at].cursor
+        a.panes[pane].tabs[at].click(row, false, false)
+        a.reveal()
+    }
+}
+
+/// The names of a bulk rename, again after every letter.
+fn App.name_all(mut a: App) needs { std.sys.Clock, Collation } {
+    if !(a.dialog is .RenameMany) { return }
+    let rule: RenameRule = match a.way {
+        0 => .Pattern { text: a.typed.clone(), start: 1, step: 1 }
+        1 => .Replace { find: a.typed.clone(), with: a.typed2.clone(), any_case: false, is_regex: false }
+        2 => .Replace { find: a.typed.clone(), with: a.typed2.clone(), any_case: false, is_regex: true }
+        3 => .Case { to: .Lower }
+        4 => .Case { to: .Upper }
+        _ => .Case { to: .Title }
+    }
+    let others: Vec<str> = []
+    let t: view Tab = a.tab()
+    for i in 0..t.list.len() { if !t.picked[i] { others.push(t.list.name(i)) } }
+    let names = new_names(a.renames, rule, false, others, a.now_ms, Collation.turkish())
+    a.names = names
+}
+
+/// Asks for a password. `locked` says what for: see [[App.locked]].
+fn App.ask_password(mut a: App, path: std.bytes.Bytes, locked: u8, wrong: bool, mut cmds: ui.Cmds<Msg>) needs { Words } {
+    a.locked = locked
+    a.typed3 = ""
+    a.dialog = .Password { path: path.clone() }
+    if wrong { a.tell(tr("Wrong password. Try again."), true) } else { a.note = "" }
+    cmds.focus(dialog_child("typed3"))
+}
+
+fn App.take_results(mut a: App, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    let came = move a.done_in
+    a.done_in = []
+    // (of several pictures of a film only the last one is shown)
+    let last_frame: u64 = 0
+    for i in 0..came.len() { if came[i] is .Frame { .. } { last_frame = i } }
+    for i in 0..came.len() {
+        match came[i] {
+            .Peeked { path, seen } => {
+                // (an answer about an item that is no longer the picked one)
+                if !same_path(path, a.preview_of) { continue }
+                if seen.picture is .Some(b) {
+                    if a.picture is .Some((id, _, _)) { sh.release_image(id) }
+                    a.picture = .Some((sh.upload_image(b.rgba.view_of(), b.w, b.h), b.w.to_f32(), b.h.to_f32()))
+                }
+                a.seen = Seen { picture: .None, facts: seen.facts.clone(), lines: seen.lines.clone(), language: seen.language.clone(), note: seen.note.clone(), pages: seen.pages, plays: seen.plays }
+                a.preview = .Shown
+            }
+            .Drawn { key, picture } => {
+                a.thumbs_out = std.num.max(a.thumbs_out, 1) - 1
+                a.thumbs.insert(key.clone(), if picture is .Some(b) { Thumb.Ready { id: sh.upload_image(b.rgba.view_of(), b.w, b.h), w: b.w.to_f32(), h: b.h.to_f32() } } else { Thumb.None })
+            }
+            .Walled { file, picture } => if picture is .Some(b) {
+                if a.wall is .Some((id, _)) { sh.release_image(id) }
+                a.wall = .Some((sh.upload_image(b.rgba.view_of(), b.w, b.h), file.clone()))
+            } else if file == "" {
+                if a.wall is .Some((id, _)) { sh.release_image(id) }
+                a.wall = .None
+            }
+            .SystemLook { look } => if look != a.system_look {
+                a.system_look = look
+                let _ = sh.set_theme(if a.look().dark { .Dark } else { .Light })
+                keep_look(look)
+            }
+            .Hashed { path, sums } => if same_path(path, a.preview_of) { a.sums = sums.clone() }
+            .PlayedTo { run, ms } => if a.playing && run == a.play_run { a.play_ms = ms }
+            .Frame { path, picture: b, run, ms } => if i == last_frame && a.playing && run == a.play_run && same_path(path, a.preview_of) {
+                a.play_ms = ms
+                let (w, h) = (b.w.to_f32(), b.h.to_f32())
+                a.picture = .Some((if a.picture is .Some((id, pw, ph)) { if pw == w && ph == h { sh.replace_image(id, b.rgba.view_of(), b.w, b.h) } else {
+                    sh.release_image(id)
+                    sh.upload_image(b.rgba.view_of(), b.w, b.h)
+                } } else { sh.upload_image(b.rgba.view_of(), b.w, b.h) }, w, h))
+            }
+            .Played { run, went } => if run == a.play_run && a.playing {
+                a.playing = false
+                a.play_ms = 0
+                if !went { a.tell(tr("The sound could not be played"), true) }
+            }
+            .Compared { first, second, a: one, b: two } => {
+                a.running = std.num.max(a.running, 1) - 1
+                if a.panes.len() == 2 {
+                    let l: view Tab = a.panes[0].tabs[a.panes[0].at]
+                    let r: view Tab = a.panes[1].tabs[a.panes[1].at]
+                    if same_path(l.path, first) && same_path(r.path, second) && l.list.len() == one.len() && r.list.len() == two.len() { a.mark(one, two) }
+                }
+                a.tell(tr("Compared"), false)
+            }
+            .Looked { path, archive, inside, items, password: _, fault, locked } => for p in 0..a.panes.len() {
+                let at = a.panes[p].at
+                if !a.panes[p].tabs[at].waits || !same_path(a.panes[p].tabs[at].path, path) { continue }
+                a.panes[p].tabs[at].waits = false
+                a.panes[p].tabs[at].fault = fault.clone()
+                a.panes[p].tabs[at].archive = archive.clone()
+                a.panes[p].tabs[at].packed = items.clone()
+                a.panes[p].tabs[at].fill(packed_list(items, inside), true, a.settings.hidden)
+                if locked { a.ask_password(archive.clone(), 0, a.secret_for(archive) != "", mut cmds) }
+            }
+            .Listed { asked, path, list, fault, locked } => for p in 0..a.panes.len() {
+                let at = a.panes[p].at
+                if !a.panes[p].tabs[at].waits || !same_path(a.panes[p].tabs[at].path, asked) { continue }
+                a.panes[p].tabs[at].waits = false
+                a.panes[p].tabs[at].fault = fault.clone()
+                a.panes[p].tabs[at].path = path.clone()
+                a.panes[p].tabs[at].fill(list.clone(), true, a.settings.hidden)
+                if locked { a.ask_password(asked.clone(), 2, a.secret_for(asked) != "", mut cmds) }
+            }
+            .Mounted { url, path, fault, locked } => {
+                a.running = std.num.max(a.running, 1) - 1
+                if locked { a.ask_password(bytes_of(url), 3, false, mut cmds) } else if fault != "" { a.note_down("$url: $fault", true) } else {
+                    a.places = find_places(a.settings)
+                    a.go(path)
+                }
+            }
+            .Measured { path, bytes } => a.folder_sizes.insert(text_of(path), bytes)
+            .Locked { path, wrong, again } => {
+                a.again = .Some(again.clone())
+                a.running = std.num.max(a.running, 1) - 1
+                a.ask_password(path.clone(), 1, wrong, mut cmds)
+            }
+            done => {
+                a.running = std.num.max(a.running, 1) - 1
+                a.take_work(done, mut cmds)
+            }
+        }
+    }
+    if a.running == 0 { a.busy = "" }
+}
+
+/// The end of an operation.
+fn App.take_work(mut a: App, done: Done, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    match done {
+        .Failed { text } => a.note_down(text, true)
+        .Report { title, lines } => a.dialog = .Report { title: title.clone(), lines: lines.clone() }
+        .OpenThis { path } => a.open_file(path)
+        .Made { path } => {
+            a.note_down("${tr("Created")}: ${text_of(leaf_of(path))}", false)
+            a.read_all()
+            a.pick_named(text_of(leaf_of(path)))
+        }
+        .Found { root, hits, note } => {
+            let t = Tab.at(root)
+            t.showing = .Found
+            t.grid = a.settings.grid
+            t.fill(hits.clone(), false, true)
+            let pane = a.active
+            a.panes[pane].tabs.push(t)
+            a.panes[pane].at = a.panes[pane].tabs.len() - 1
+            a.tell(note, false)
+            cmds.focus(list_id(pane))
+        }
+        .Files { what, out, undo } => {
+            if out.failures.len() > 0 {
+                let more = if out.failures.len() > 1 { " (+${out.failures.len() - 1})" } else { "" }
+                a.note_down("${out.failures[0].text()}$more", true)
+            } else if out.cancelled { a.note_down("${tr("Cancelled")}: ${items_text(out.done.len())}", true) } else { a.note_down("${tr(what)}: ${items_text(out.done.len())}", false) }
+            if out.done.len() > 0 {
+                match undo {
+                    .No => {}
+                    .Moves => a.undo.push(.Moves { done: out.done.clone(), what: "move" })
+                    .Trashed => a.undo.push(.Trashed { done: out.done.clone() })
+                    .Copies => a.undo.push(.Copies { done: out.done.clone() })
+                }
+                if undo == .Moves || what == "Taken back" { if a.tags.follow(out.done) { a.tags.save() } }
+            }
+            a.folder_sizes = std.Map.new()
+            a.read_all()
+        }
+        _ => {}
+    }
+}
+
+fn App.read_all(mut a: App) needs { ActNeeds } { for p in 0..a.panes.len() { a.read(p, true) } }

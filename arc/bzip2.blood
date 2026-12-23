@@ -1,0 +1,154 @@
+/// BZip2, for 7z, zip and tar.bz2.
+namespace opah
+
+/// Unpacks one or more streams that follow each other. Returns how many bytes of `src` they took.
+@overflow(wrap)
+pub fn unpack_bzip2(src: [u8], sink: |[u8]| -> bool) -> u64 fails { ArchiveFault } {
+    let b = HighBits.new(0)
+    let first = true
+    let out: Vec<u8> = Vec.with_capacity(1048576)
+    loop {
+        let start = (b.position() + 7) / 8
+        if start + 4 > src.len || src[start] != 'B' || src[start + 1] != 'Z' || src[start + 2] != 'h' {
+            if first { fail ArchiveFault.NotRead }
+            return start
+        }
+        let level = src[start + 3].to_u64() - 48
+        if level < 1 || level > 9 { fail ArchiveFault.NotRead }
+        first = false
+        b = HighBits.new(start + 4)
+        let most = level * 100000
+        let links: Vec<u32> = Vec.filled(most, 0u32)
+        loop {
+            let magic = (b.read(src, 24) << 24) | b.read(src, 24)
+            let check = b.read(src, 32)
+            if magic == 0x177245385090 { break }
+            if magic != 0x314159265359 || b.past(src) { fail ArchiveFault.NotRead }
+            let _ = check
+            unpack_bzip2_block(src, mut b, mut links, most, mut out)?
+            if !sink(out.view_of()) { fail ArchiveFault.Stopped }
+            out.clear()
+        }
+    }
+}
+
+@overflow(wrap)
+fn unpack_bzip2_block(src: [u8], mut b: HighBits, mut links: Vec<u32>, most: u64, mut out: Vec<u8>) fails { ArchiveFault } {
+    if b.read(src, 1) != 0 { fail ArchiveFault.NotRead }
+    let origin = b.read(src, 24)
+    let used: Vec<u8> = []
+    let groups = b.read(src, 16)
+    for i in 0..16 {
+        if (groups >> (15 - i)) & 1 == 0 { continue }
+        let some = b.read(src, 16)
+        for k in 0..16 { if (some >> (15 - k)) & 1 != 0 { used.push((i * 16 + k).to_u8()) } }
+    }
+    let table_count = b.read(src, 3)
+    let picks = b.read(src, 15)
+    if used.len() == 0 || table_count < 2 || table_count > 6 || picks == 0 { fail ArchiveFault.NotRead }
+    let recent: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    let pick: Vec<u8> = Vec.with_capacity(picks)
+    for _i in 0..picks {
+        let j: u64 = 0
+        while b.read(src, 1) != 0 {
+            j += 1
+            if j >= table_count { fail ArchiveFault.NotRead }
+        }
+        let v = recent[j]
+        while j > 0 {
+            recent[j] = recent[j - 1]
+            j -= 1
+        }
+        recent[0] = v
+        pick.push(v)
+    }
+    let symbols = used.len() + 2
+    let tables: Vec<HighCodes> = []
+    for _t in 0..table_count {
+        let lengths: Vec<u8> = []
+        let len = b.read(src, 5)
+        for _s in 0..symbols {
+            while b.read(src, 1) != 0 {
+                if b.read(src, 1) == 0 { len += 1 } else { len -= 1 }
+                if len < 1 || len > 20 { fail ArchiveFault.NotRead }
+            }
+            lengths.push(len.to_u8())
+        }
+        let Some(t) = HighCodes.new(lengths.view_of()) else { fail ArchiveFault.NotRead }
+        tables.push(t)
+    }
+    let count: [u32; 256] = [0; 256]
+    let n: u64 = 0
+    let run: u64 = 0
+    let weight: u64 = 1
+    let group: u64 = 0
+    let left: u64 = 0
+    let which: u64 = 0
+    loop {
+        if left == 0 {
+            if group >= pick.len() || b.past(src) { fail ArchiveFault.NotRead }
+            which = pick[group].to_u64()
+            group += 1
+            left = 50
+        }
+        left -= 1
+        b.fill(src)
+        let s = tables[which].next(mut b)
+        if s < 2 {
+            run += weight << s
+            weight = weight << 1
+            if run > most { fail ArchiveFault.NotRead }
+            continue
+        }
+        if run > 0 {
+            let v = used[0]
+            if n + run > most { fail ArchiveFault.NotRead }
+            count[v.to_u64()] += run.to_u32()
+            for i in n..n + run { links[i] = v.to_u32() }
+            n += run
+            run = 0
+            weight = 1
+        }
+        if s == symbols - 1 { break }
+        if s >= symbols || n >= most { fail ArchiveFault.NotRead }
+        let k = s - 1
+        let v = used[k]
+        used.copy_within(1, 0, k)
+        used[0] = v
+        count[v.to_u64()] += 1
+        links[n] = v.to_u32()
+        n += 1
+    }
+    if origin >= n { fail ArchiveFault.NotRead }
+    let from: [u32; 256] = [0; 256]
+    let sum: u32 = 0
+    for i in 0..256 {
+        from[i] = sum
+        sum += count[i]
+    }
+    // (each entry gets the place of the byte that follows it in its upper bits)
+    for i in 0..n {
+        let v = (links[i] & 255).to_u64()
+        links[from[v].to_u64()] |= i.to_u32() << 8
+        from[v] += 1
+    }
+    let at = (links[origin] >> 8).to_u64()
+    let same: u64 = 0
+    let last: u32 = 256
+    for _i in 0..n {
+        let e = links[at]
+        at = (e >> 8).to_u64()
+        let v = e & 255
+        if same == 4 {
+            for _k in 0..v { out.push(last.to_u8()) }
+            same = 0
+            last = 256
+            continue
+        }
+        if v == last { same += 1 } else {
+            same = 1
+            last = v
+        }
+        out.push(v.to_u8())
+    }
+}

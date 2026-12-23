@@ -1,0 +1,243 @@
+/// Which names a typed text finds: a part of the name, `*` and `?` patterns, `re:` expressions, and `ext:` words.
+namespace opah
+
+pub struct NameTest {
+    /// Extensions asked for, and those left out (`-ext:lnk`), folded.
+    pub exts: Vec<str>
+    pub not_exts: Vec<str>
+    /// Any of them finds a name; none finds every name.
+    priv conds: Vec<Cond>
+    priv folding: Folding
+}
+
+enum Cond {
+    Regex { matcher: regex.Matcher }
+    /// Folded patterns, any of which fits the whole name.
+    Patterns { list: Vec<str> }
+    /// Folded.
+    Part { text: str }
+}
+
+/// The filter of an open folder. `;` separates conditions once an expression is among them.
+pub fn NameTest.filter(text: str) -> NameTest {
+    let t = split_ext_words(text)
+    let has_regex = false
+    for p in t.name.split(";") { has_regex = has_regex || starts_with_re(p.trim_start()) }
+    let conds: Vec<Cond> = []
+    if has_regex {
+        for p in t.name.split(";") {
+            let p = p.trim()
+            if p != "" { conds.push(condition(p)) }
+        }
+    } else if t.name != "" {
+        conds.push(condition(t.name))
+    }
+    NameTest { exts: move t.exts, not_exts: move t.not_exts, conds, folding: .Name }
+}
+
+/// A search in subfolders: accents may be left out, a pattern is one pattern.
+pub fn NameTest.search(text: str) -> NameTest {
+    let t = split_ext_words(text)
+    let name = folded_text(t.name.trim(), .Search)
+    let conds: Vec<Cond> = []
+    if is_pattern(name) { conds.push(.Patterns { list: [name] }) } else if name != "" { conds.push(.Part { text: name }) }
+    NameTest { exts: move t.exts, not_exts: move t.not_exts, conds, folding: .Search }
+}
+
+pub fn NameTest.finds_all(t: NameTest) -> bool { t.conds.is_empty() && t.exts.is_empty() && t.not_exts.is_empty() }
+
+fn starts_with_re(p: str) -> bool { p.len() >= 3 && std.text.ascii_lower_str(p).starts_with("re:") }
+fn is_pattern(p: str) -> bool { p.contains("*") || p.contains("?") }
+
+fn condition(p: str) -> Cond {
+    if starts_with_re(p) {
+        let pattern = p[3..p.len()].trim_start()
+        if pattern != "" {
+            // (one that does not compile, being typed still, is looked for as text)
+            let made: Option<regex.Matcher> = try { .Some(regex.Matcher.compile("(?i)$pattern", regex.CompileOptions {})?) } catch { regex.Refused { .. } => .None }
+            if made is .Some(matcher) { return .Regex { matcher: move matcher } }
+        }
+    }
+    if !is_pattern(p) { return .Part { text: folded_text(p, .Name) } }
+    let list: Vec<str> = []
+    for one in p.split(";") {
+        let one = folded_text(one.trim(), .Name)
+        // (as Windows has it, "*.*" is every name, dot or none)
+        if one != "" { list.push(if one == "*.*" { "*" } else { one }) }
+    }
+    .Patterns { list }
+}
+
+pub fn folded_text(text: str, how: Folding) -> str {
+    let b = std.bytes.Bytes.new()
+    push_folded(text, how, mut b)
+    (move b).into_str_lossy()
+}
+
+pub struct ExtWords { name: str, exts: Vec<str>, not_exts: Vec<str> }
+
+/// Takes the `ext:pdf,docx` and `-ext:lnk` words out of a text. A text without any stays as it was typed.
+pub fn split_ext_words(text: str) -> ExtWords {
+    let w = ExtWords { name: "", exts: [], not_exts: [] }
+    let rest: Vec<str> = []
+    let any = false
+    for word in text.split_whitespace() {
+        let out = word.starts_with("-")
+        let head: u64 = if out { 1 } else { 0 }
+        let list = ext_list(word[head..word.len()].clone())
+        if list == "" {
+            rest.push(word.clone())
+            continue
+        }
+        any = true
+        for e in cut_start(list, "=").replace(";", ",").split(",") {
+            let e = folded_text(cut_start(e.trim(), "*."), .Case)
+            if e == "" { continue }
+            if out { if !w.not_exts.contains(e) { w.not_exts.push(e) } } else if !w.exts.contains(e) { w.exts.push(e) }
+        }
+    }
+    w.name = if any { std.text.join(rest, " ") } else { text.clone() }
+    w
+}
+
+/// The list of an `ext:` word; empty for any other word, and for one still being typed ("ext:").
+fn ext_list(word: str) -> str {
+    if !std.text.ascii_lower_str(word).starts_with("ext:") { return "" }
+    let list = word[4..word.len()]
+    if cut_start(list, ".,;=") == "" { "" } else { list.clone() }
+}
+
+fn cut_start(s: str, cut: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) < 128 && cut.contains(s[i..i + 1]) { i += 1 }
+    s[i..s.len()].clone()
+}
+
+/// The names of a listing, folded once, each with a 0 behind it. Every further letter typed searches this one buffer.
+pub struct FoldedNames {
+    text: std.bytes.Bytes
+    /// Where the name of each entry starts, and at the end the length of `text`.
+    starts: Vec<u32>
+}
+
+pub fn Listing.folded(l: Listing) -> FoldedNames {
+    let text = std.bytes.Bytes.with_capacity(l.names.len() + 64)
+    let starts: Vec<u32> = Vec.with_capacity(l.len() + 1)
+    for i in 0..l.len() {
+        starts.push(text.len().to_u32())
+        push_folded(l.raw(i), .Name, mut text)
+        text.push_byte(0)
+    }
+    starts.push(text.len().to_u32())
+    FoldedNames { text, starts }
+}
+
+fn FoldedNames.name(f: view FoldedNames, i: u64) -> [u8] from { f } {
+    f.text.view_range(f.starts[i].to_u64(), f.starts[i + 1].to_u64() - 1)
+}
+
+/// The entries the text finds, in the order of the listing.
+pub fn NameTest.pick(t: NameTest, l: Listing, f: FoldedNames) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if t.conds.len() == 1 && t.conds[0] is .Part { text } {
+        if text != "" {
+            // one scan over all names at once
+            let hay = f.text.view_of()
+            let needle: [u8] = text
+            let i: u64 = 0
+            let at: u64 = 0
+            loop {
+                let hit = std.bytes.find(hay, at, hay.len(), needle)
+                if hit >= hay.len() { break }
+                while f.starts[i + 1].to_u64() <= hit { i += 1 }
+                if t.ext_ok(l.raw(i)) { out.push(i.to_u32()) }
+                at = f.starts[i + 1].to_u64()
+                i += 1
+            }
+            return out
+        }
+    }
+    for i in 0..l.len() {
+        if t.ext_ok(l.raw(i)) && t.any_finds(l.raw(i), f.name(i)) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// Whether one name is found. `scratch` is a buffer to reuse.
+pub fn NameTest.finds(t: NameTest, name: [u8], mut scratch: std.bytes.Bytes) -> bool {
+    if !t.ext_ok(name) { return false }
+    if t.conds.is_empty() { return true }
+    scratch.clear()
+    push_folded(name, t.folding, mut scratch)
+    t.any_finds(name, scratch)
+}
+
+fn NameTest.any_finds(t: NameTest, name: [u8], folded: [u8]) -> bool {
+    if t.conds.is_empty() { return true }
+    for c in t.conds {
+        let yes = match c {
+            .Regex { matcher } => matcher.is_match_bytes_at(name, 0)
+            .Patterns { list } => fits_any(list, folded)
+            .Part { text } => std.bytes.find(folded, 0, folded.len(), text) < folded.len()
+        }
+        if yes { return true }
+    }
+    false
+}
+
+fn fits_any(list: Vec<str>, name: [u8]) -> bool {
+    for p in list { if fits(p, name) { return true } }
+    false
+}
+
+/// `*` is any run, `?` one character; the pattern fits the whole name.
+pub fn fits(p: [u8], s: [u8]) -> bool {
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = .Some(pi)
+            mark = si
+            pi += 1
+        } else if pi < p.len() && p[pi] == '?' {
+            pi += 1
+            si += char_size(s[si])
+        } else if pi < p.len() && p[pi] == s[si] {
+            pi += 1
+            si += 1
+        } else if star is .Some(at) {
+            pi = at + 1
+            mark += char_size(s[mark])
+            si = mark
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1 }
+    pi == p.len()
+}
+
+@inline
+fn char_size(b: u8) -> u64 { if b < 0xC0 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 } }
+
+fn NameTest.ext_ok(t: NameTest, name: [u8]) -> bool {
+    if t.exts.is_empty() && t.not_exts.is_empty() { return true }
+    let at = ext_after_dot(name)
+    if at is .Some(from) {
+        let ext = folded_text(text_of(name[from..name.len()]), .Case)
+        return !t.not_exts.contains(ext) && (t.exts.is_empty() || t.exts.contains(ext))
+    }
+    t.exts.is_empty()
+}
+
+/// Where the text behind the last dot starts, if something stands before that dot.
+fn ext_after_dot(name: [u8]) -> Option<u64> {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name[i] == '.' { return if i == 0 { .None } else { .Some(i + 1) } }
+    }
+    .None
+}

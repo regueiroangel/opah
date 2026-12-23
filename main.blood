@@ -1,0 +1,33 @@
+namespace opah
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.Argv, LocaleSys, FilesSys, WakeSys, ui.WindowHost, ui.WindowFrame, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        // ssh asks for the password this way; see net/sftp.blood
+        if args.len() == 1 && std.sys.Env.var("OPAH_SECRET") is .Some(secret) {
+            let _ = try std.sys.Stdio.write_out("$secret\n")
+            return 0
+        }
+        provide { Given.Of(given_vars()) } {
+            if args.len() == 1 && args[0] == "dock" { return provide { Collation.User(names_turkish()), Words.Spoken() } { run_dock() } }
+            if args.len() == 1 && args[0] == "desktop" { return provide { Collation.User(names_turkish()), Words.Spoken() } { run_window(desk_folder(), true) } }
+            // nothing, a folder, or a page or address: the window
+            if args.is_empty() { return provide { Collation.User(names_turkish()), Words.Spoken() } { run_window("", false) } }
+            if args.len() == 1 && place_given(args[0]) is .Some(place) { return provide { Collation.User(names_turkish()), Words.Spoken() } { run_window(place, false) } }
+            run_command(args)
+        }
+    }
+}
+
+/// What the window opens for one word of the command line: a page, an address, or a folder as a path or as a file: address.
+/// A command that stands alone wins over a folder of its name; ./NAME is the folder.
+fn place_given(text: str) -> Option<str> needs { std.os.Libc, std.sys.Env, FilesSys } {
+    if is_a_page(text) { return .Some(text.clone()) }
+    if text == "trash-list" || text == "trash-empty" || text == "help" || text.starts_with("-") { return .None }
+    let path = if text.starts_with("file://") { unescape_path(bytes_of(text[7..text.len()])) } else { tidy_path(absolute([text.clone()], 0, 1)[0], true) }
+    if is_a_folder(path) { .Some(text_of(path)) } else { .None }
+}
+
+/// "settings:", "tag:2", "sftp://host/folder".
+fn is_a_page(text: str) -> bool { text == "home:" || text == "settings:" || text == "trash:" || text.starts_with("tag:") || text.starts_with("sftp://") }

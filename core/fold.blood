@@ -1,0 +1,230 @@
+/// Text without case, for finding names: "ISLEM" finds "İşlem".
+namespace opah
+
+/// How far apart two spellings may be and still count as one.
+@derive(Copy, Eq)
+pub enum Folding {
+    /// Composed characters in lower case; nothing else (extensions).
+    Case
+    /// Case, the dotless ı as i, and Arabic without its vowel signs (the filter of an open folder).
+    Name
+    /// [[Folding.Name]] and the plain letters people type for accented ones: "sarki" finds "Şarkı" (a search in subfolders).
+    Search
+}
+
+/// Appends `name`, folded.
+pub fn push_folded(name: [u8], how: Folding, mut out: std.bytes.Bytes) {
+    if is_ascii(name) {
+        let at = out.len()
+        out.push_bytes(name)
+        ascii_lower(mut out.slice_mut(at, at + name.len()))
+        return
+    }
+    if may_compose(name) {
+        let chars: Vec<u32> = Vec.with_capacity(name.len())
+        let i: u64 = 0
+        while i < name.len() {
+            let (c, size) = decode(name, i)
+            chars.push(c)
+            i += size
+        }
+        compose(mut chars)
+        for c in chars { push_fold(c, how, mut out) }
+        return
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name[i]
+        if b < 128 {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b | 32 } else { b })
+            i += 1
+        } else {
+            let (c, size) = decode(name, i)
+            push_fold(c, how, mut out)
+            i += size
+        }
+    }
+}
+
+/// Whether a text holds a character that composing may change. Names made on Windows or Linux hold none.
+fn may_compose(name: [u8]) -> bool {
+    let i: u64 = 0
+    while i < name.len() {
+        // (0xCC starts U+0300; nothing below it moves)
+        if name[i] < 0xCC {
+            i += 1
+            continue
+        }
+        let (c, size) = decode(name, i)
+        i += size
+        // the scripts most names are written in: Greek, Cyrillic and the common Han
+        if (c >= 0x388 && c < 0x483) || (c >= 0x3400 && c < 0xA66F) { continue }
+        let word = found(MOVING, c.to_u64() << 32) ?? 0xFFFFFFFFFFFFFFFF
+        if word & 0xFFFFFFFF <= c.to_u64() { return true }
+    }
+    false
+}
+
+fn push_fold(c: u32, how: Folding, mut out: std.bytes.Bytes) {
+    // (İ is the one capital whose small letter is two characters)
+    if c == 0x130 {
+        out.push_byte('i')
+        if how == .Case { let _ = out.push_scalar(0x307) }
+        return
+    }
+    let l = lower_of(c)
+    if how != .Case {
+        if l == 0x307 || l == 0x640 || (l >= 0x64B && l <= 0x65F) || l == 0x670 { return }
+        if l == 0x131 { l = 'i' }
+        if l == 0x671 { l = 0x627 }
+    }
+    let _ = out.push_scalar(if how == .Search && l >= 128 { plain_letter(l) } else { l })
+}
+
+/// A folded letter as the plain one a search accepts for it.
+fn plain_letter(c: u32) -> u32 {
+    if c >= 0x660 && c <= 0x669 { return c - 0x660 + 48 }
+    if c >= 0x6F0 && c <= 0x6F9 { return c - 0x6F0 + 48 }
+    match c {
+        0x15F => 's'
+        0x11F => 'g'
+        0xFC => 'u'
+        0xFB => 'u'
+        0xF6 => 'o'
+        0xE7 => 'c'
+        0xEE => 'i'
+        0xE2 => 'a'
+        0xE1 => 'a'
+        0xE0 => 'a'
+        0xE4 => 'a'
+        0xE9 => 'e'
+        0xE8 => 'e'
+        0xEA => 'e'
+        0xEB => 'e'
+        // Arabic: the hamza or madda on a letter is mostly left out, and a final ة / ى is written ه / ي
+        0x623 => 0x627
+        0x625 => 0x627
+        0x622 => 0x627
+        0x624 => 0x648
+        0x629 => 0x647
+        0x649 => 0x64A
+        0x626 => 0x64A
+        // the Persian keyboard's yeh and kaf, which look the same
+        0x6CC => 0x64A
+        0x6A9 => 0x643
+        x => x
+    }
+}
+
+pub fn is_ascii(b: [u8]) -> bool {
+    let any: u8 = 0
+    for x in b { any |= x }
+    any < 128
+}
+
+fn ascii_lower(mut b: [u8]) {
+    for i in 0..b.len() {
+        let x = b[i]
+        b[i] = if x >= 'A' && x <= 'Z' { x | 32 } else { x }
+    }
+}
+
+// Unicode's canonical composition (NFC): a name copied from a Mac holds "é" as two characters.
+
+const HANGUL: u32 = 0xAC00
+
+/// Composes `chars` in place.
+pub fn compose(mut chars: Vec<u32>) {
+    let parts: Vec<u32> = Vec.with_capacity(chars.len() + 8)
+    for c in chars { push_parts(c, mut parts) }
+    order_marks(mut parts)
+    chars.clear()
+    let starter: Option<u64> = .None
+    let last_class: u8 = 0
+    for c in parts {
+        let class = combining_class(c)
+        if starter is .Some(at) {
+            // (a mark joins its letter unless one of the same class, or a letter, stands between)
+            let free = last_class < class || (last_class == 0 && chars.len() == at + 1)
+            if free && composed(chars[at], c) is .Some(x) {
+                chars[at] = x
+                continue
+            }
+        }
+        if class == 0 { starter = .Some(chars.len()) }
+        last_class = class
+        chars.push(c)
+    }
+}
+
+fn push_parts(c: u32, mut out: Vec<u32>) {
+    if c < 0xC0 {
+        out.push(c)
+        return
+    }
+    if c >= HANGUL && c < HANGUL + 11172 {
+        let s = c - HANGUL
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + s % 588 / 28)
+        if s % 28 != 0 { out.push(0x11A7 + s % 28) }
+        return
+    }
+    if found(DECOMPOSE, c.to_u64() << 42) is .Some(word) {
+        if word >> 42 == c.to_u64() {
+            push_parts(((word >> 21) & 0x1FFFFF).to_u32(), mut out)
+            let second = (word & 0x1FFFFF).to_u32()
+            if second != 0 { push_parts(second, mut out) }
+            return
+        }
+    }
+    out.push(c)
+}
+
+/// The first word of a sorted table that is not below `want`.
+fn found(table: [u64], want: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if table[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < table.len() { .Some(table[lo]) } else { .None }
+}
+
+fn composed(a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return .Some(HANGUL + ((a - 0x1100) * 21 + (b - 0x1161)) * 28)
+    }
+    if a >= HANGUL && a < HANGUL + 11172 && (a - HANGUL) % 28 == 0 && b > 0x11A7 && b < 0x11C3 { return .Some(a + (b - 0x11A7)) }
+    let want = b.to_u64() << 42 | a.to_u64() << 21
+    let word = found(COMPOSE, want) ?? 0
+    if word >> 21 == want >> 21 { .Some((word & 0x1FFFFF).to_u32()) } else { .None }
+}
+
+fn combining_class(c: u32) -> u8 {
+    if c < 0x300 { return 0 }
+    let lo: u64 = 0
+    let hi = COMBINING.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let run = COMBINING[mid]
+        if (run >> 8) & 0xFFFFFF < c.to_u64() { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == COMBINING.len() || COMBINING[lo] >> 32 > c.to_u64() { return 0 }
+    (COMBINING[lo] & 255).to_u8()
+}
+
+/// Puts the marks behind each letter in their canonical order.
+fn order_marks(mut chars: Vec<u32>) {
+    for i in 1..chars.len() {
+        let c = chars[i]
+        let class = combining_class(c)
+        if class == 0 { continue }
+        let at = i
+        while at > 0 && combining_class(chars[at - 1]) > class {
+            chars[at] = chars[at - 1]
+            at -= 1
+        }
+        chars[at] = c
+    }
+}

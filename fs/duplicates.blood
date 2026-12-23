@@ -1,0 +1,153 @@
+/// Files with the same content: first the same size, then the same first 64 KB, then the same whole.
+namespace opah
+
+pub struct DuplicateGroup { pub size: u64, pub files: Vec<Duplicate> }
+
+pub struct Duplicate {
+    pub path: std.bytes.Bytes
+    pub modified_ms: i64
+    /// Other names of this very file (hard links): deleting one frees nothing.
+    pub links: Vec<std.bytes.Bytes>
+    /// Part of the system, or in a trash: not offered for deletion.
+    pub protected: bool
+}
+
+/// What deleting all but one copy would free.
+pub fn DuplicateGroup.wasted(g: DuplicateGroup) -> u64 {
+    let plain: u64 = 0
+    for f in g.files { if f.links.is_empty() { plain += 1 } }
+    g.size * (if plain == g.files.len() { plain - 1 } else { plain })
+}
+
+const HEAD_BYTES: u64 = 65536
+const HASH_BYTES: u64 = 1048576
+
+@derive(Copy)
+struct Candidate { node: u32, size: u64 }
+
+@derive(Copy)
+struct Known { node: u32, size: u64, dev: u64, ino: u64, modified_ms: i64, digest: [u8; 32], read: bool }
+
+/// The groups of files in a measured tree whose content is the same, most wasteful first.
+pub fn find_duplicates(t: DiskTree, home: str) -> Vec<DuplicateGroup> needs { std.os.Libc, std.tasks.Tasks } {
+    let files: Vec<Candidate> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.is_dir && n.size > 0 { files.push(Candidate { node: i.to_u32(), size: n.size }) }
+    }
+    files.sort_unstable_by({ a, b => a.size.cmp(b.size).then_with({ => a.node.cmp(b.node) }) })
+    let same_size: Vec<Candidate> = []
+    for i in 0..files.len() {
+        let before = i > 0 && files[i - 1].size == files[i].size
+        let after = i + 1 < files.len() && files[i + 1].size == files[i].size
+        if before || after { same_size.push(files[i]) }
+    }
+    let heads = std.tasks.par_map_dynamic(same_size, 16, { c => read_digest(t.path(c.node.to_u64()), .Head, c.node, c.size) })
+    // (a file that cannot be read, or that changed meanwhile, is no duplicate of anything)
+    let alike = groups_of(heads)
+    let small: Vec<Vec<Known>> = []
+    let large: Vec<Known> = []
+    for g in alike {
+        if g[0].size <= HEAD_BYTES { small.push(g.clone()) } else { for k in g { large.push(k) } }
+    }
+    let whole = std.tasks.par_map_dynamic(large, 1, { k => read_digest(t.path(k.node.to_u64()), .Whole, k.node, k.size) })
+    let out: Vec<DuplicateGroup> = []
+    for g in small { out.push(as_group(t, g, home)) }
+    for g in groups_of(whole) { out.push(as_group(t, g, home)) }
+    out.sort_by({ a, b =>
+        b.wasted().cmp(a.wasted()).then_with({ => b.size.cmp(a.size) }).then_with({ => path_cmp(a.files[0].path, b.files[0].path) })
+    })
+    out
+}
+
+@derive(Copy, Eq)
+enum Extent { Head, Whole }
+
+fn read_digest(path: std.bytes.Bytes, extent: Extent, node: u32, size: u64) -> Known needs { std.os.Libc } {
+    let none = Known { node, size, dev: 0, ino: 0, modified_ms: 0, digest: [0u8; 32], read: false }
+    try {
+        let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer let_go(move cwd)
+        let fd = cwd.open_at_bytes(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0)?
+        defer close_file(move fd)
+        let st = std.os.zero_statx()
+        stat_open(fd, mut st)?
+        if st.size != size || st.mode.to_u32() & S_IFMT != 0x8000 { return none }
+        let limit = if extent == .Head { std.num.min(size, HEAD_BYTES) } else { size }
+        let h = std.hash.Blake3.new()
+        let buf: Vec<u8> = Vec.filled(std.num.min(limit, HASH_BYTES), 0u8)
+        let at: u64 = 0
+        while at < limit {
+            let want = std.num.min(limit - at, buf.len())
+            let n = fd.pread(mut buf.slice_mut(0, want), at)?
+            if n == 0 { return none }
+            h.update(buf.view_of()[0..n])
+            at += n
+        }
+        Known { node, size, dev: st.dev(), ino: st.ino, modified_ms: millis(st.mtime_sec, st.mtime_nsec), digest: h.finish(), read: true }
+    } catch {
+        std.os.Errno { .. } => none
+    }
+}
+
+/// Ends a handle on a file that something else will close.
+pub fn let_go(move dir: std.os.DirFd) { let _ = std.os.DirFd.into_raw(move dir) }
+
+/// Runs of two or more different files with the same size and digest, hard links counted once.
+fn groups_of(all: Vec<Known>) -> Vec<Vec<Known>> {
+    let v: Vec<Known> = []
+    for k in all { if k.read { v.push(k) } }
+    v.sort_unstable_by({ a, b => a.size.cmp(b.size).then_with({ => std.bytes.cmp(a.digest, b.digest) }).then_with({ => a.dev.cmp(b.dev) }).then_with({ => a.ino.cmp(b.ino) }).then_with({ => a.node.cmp(b.node) }) })
+    let out: Vec<Vec<Known>> = []
+    let from: u64 = 0
+    while from < v.len() {
+        let to = from + 1
+        let different = false
+        while to < v.len() && v[to].size == v[from].size && v[to].digest == v[from].digest {
+            different = different || v[to].ino != v[from].ino || v[to].dev != v[from].dev
+            to += 1
+        }
+        if different { out.push(v.slice(from, to)) }
+        from = to
+    }
+    out
+}
+
+fn as_group(t: DiskTree, g: Vec<Known>, home: str) -> DuplicateGroup {
+    let files: Vec<Duplicate> = []
+    for i in 0..g.len() {
+        let path = t.path(g[i].node.to_u64())
+        if i > 0 && g[i].ino == g[i - 1].ino && g[i].dev == g[i - 1].dev {
+            let last = files.len() - 1
+            files[last].links.push(path)
+        } else {
+            let protected = is_protected(path, home)
+            files.push(Duplicate { path, modified_ms: g[i].modified_ms, links: [], protected })
+        }
+    }
+    files.sort_by({ a, b => path_cmp(a.path, b.path) })
+    DuplicateGroup { size: g[0].size, files }
+}
+
+/// Whether a path belongs to the system or to a trash.
+pub fn is_protected(path: [u8], home: str) -> bool {
+    let p = text_of(path)
+    for root in ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/boot", "/opt", "/var", "/snap", "/nix", "/gnu", "$home/.local/share/flatpak", "$home/.local/share/Trash"] {
+        if p == root || p.starts_with("$root/") { return true }
+    }
+    for part in p.split("/") {
+        if part == ".Trash" { return true }
+        if part.len() > 7 && part.starts_with(".Trash-") && std.text.trim_bytes(part[7..part.len()].clone(), { b => std.text.is_ascii_digit(b) }) == "" { return true }
+    }
+    false
+}
+
+pub fn close_file(move fd: std.os.Fd) needs { std.os.Libc } { let _ = try std.os.close(move fd) }
+
+/// Orders paths folder by folder: "a/z" before "a b/c".
+pub fn path_cmp(a: [u8], b: [u8]) -> Ordering {
+    let i = std.bytes.common_prefix_len(a, b)
+    let x: u8 = if i == a.len() || a[i] == '/' { 0 } else { a[i] }
+    let y: u8 = if i == b.len() || b[i] == '/' { 0 } else { b[i] }
+    if x == y { a.len().cmp(b.len()) } else { x.cmp(y) }
+}

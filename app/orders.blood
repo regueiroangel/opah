@@ -1,0 +1,539 @@
+/// The commands: what a menu item, a button and a shortcut mean.
+namespace opah
+
+fn App.do_act(mut a: App, act: Act, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    let pane = a.active
+    let at = a.panes[pane].at
+    let menu = a.menu
+    let was_open = menu is .Some(_)
+    a.menu = .None
+    let showing = a.panes[pane].tabs[at].showing
+    let folder = a.panes[pane].tabs[at].path.clone()
+    let picked = a.panes[pane].tabs[at].picked_paths()
+    if a.desk && a.desk_act(act, picked) { return }
+    match act {
+        .Open => {
+            let t: view Tab = a.panes[pane].tabs[at]
+            if t.rows.is_empty() || showing == .Trash || !showing.lists() { return }
+            let i = t.rows[t.cursor].to_u64()
+            let path = t.path_of(i)
+            if t.list.entries[i].is_dir() { a.go(path) } else { a.go_or_open(path) }
+        }
+        .OpenTab => for p in picked { if is_a_folder(p) || is_remote(p) || split_archive(p) is .Some(_) { a.new_tab(p) } }
+        .OpenLocation => if picked.len() > 0 {
+            a.go(parent_of(picked[0]))
+            a.pick_named(text_of(leaf_of(picked[0])))
+        }
+        .NewTab => a.new_tab(bytes_of("home:"))
+        .CloseTab => a.shut_tab(pane, at, mut cmds)
+        .NextTab => {
+            a.panes[pane].at = (at + 1) % a.panes[pane].tabs.len()
+            a.read(pane, true)
+        }
+        .Back => if a.panes[pane].tabs[at].back.try_pop() is .Some(to) {
+            if showing != .Found { a.panes[pane].tabs[at].ahead.push(folder.clone()) }
+            a.show(to, showing_of(to))
+        }
+        .Ahead => if a.panes[pane].tabs[at].ahead.try_pop() is .Some(to) {
+            a.panes[pane].tabs[at].back.push(folder.clone())
+            a.show(to, showing_of(to))
+        }
+        .Up => match showing {
+            .Found => a.show(folder, .Folder)
+            .Folder | .Archive | .Remote => if folder.len() > root_len(folder) { a.go(bytes_of(parent_of(folder))) }
+            _ => {}
+        }
+        .Home => a.go("home:")
+        .Computer => a.go(if std.os.target() is .Windows { "home:" } else { "/" })
+        .Settings => a.go("settings:")
+        .Reload => {
+            a.places = find_places(a.settings)
+            a.jobs_out.push((.Look, .SystemLook))
+            a.read_all()
+        }
+        .Copy | .Cut => if showing != .Trash && picked.len() > 0 {
+            let text = ""
+            for p in picked { text.push(if text == "" { text_of(p) } else { "\n${text_of(p)}" }) }
+            let _ = sh.clipboard_write(text)
+            let n = picked.len()
+            a.clip = Clip { paths: picked, cut: act == .Cut }
+            a.tell("${items_text(n)}: ${tr(if act == .Cut { "ready to move, paste them with Ctrl+V" } else { "ready to copy, paste them with Ctrl+V" })}", false)
+        }
+        .CopyPath => if picked.len() > 0 {
+            let _ = sh.clipboard_write(text_of(picked[0]))
+            a.tell(tr("Path copied"), false)
+        }
+        .Paste => if showing == .Folder || showing == .Remote || showing == .Archive {
+            let clip = a.clip.clone()
+            a.put(clip.paths, folder, if clip.cut { .Move } else { .Copy }, mut cmds)
+            if clip.cut { a.clip = Clip { paths: [], cut: false } }
+        }
+        .Duplicate => if showing == .Folder { a.put(picked, folder, .Copy, mut cmds) }
+        .Trash => if picked.len() > 0 { if showing == .Trash { a.tell(tr("These items are in the trash; Shift+Delete deletes them permanently"), true) } else if showing == .Remote { a.dialog = .Delete { paths: picked } } else if showing == .Archive { a.tell(tr("Items cannot be taken out of an archive"), true) } else { a.start("Moving to the trash", .Trash { paths: picked }, mut cmds) } }
+        .Delete => {
+            if picked.is_empty() || showing == .Archive { return }
+            if showing != .Trash {
+                a.dialog = .Delete { paths: picked }
+                return
+            }
+            let trash = Trash.of_user()
+            let paths: Vec<std.bytes.Bytes> = []
+            let t: view Tab = a.panes[pane].tabs[at]
+            for i in 0..t.picked.len() { if t.picked[i] {
+                paths.push(trash.item(t.trashed[i].name))
+                let record = trash.record(t.trashed[i].name)
+                if look_at(record) is .Some(_) { paths.push(record) }
+            } }
+            a.dialog = .Delete { paths }
+        }
+        .Restore => if showing == .Trash {
+            let items: Vec<TrashedItem> = []
+            let t: view Tab = a.panes[pane].tabs[at]
+            for i in 0..t.picked.len() { if t.picked[i] { items.push(t.trashed[i].clone()) } }
+            if items.len() > 0 { a.start("Restoring", .Restore { items }, mut cmds) }
+        }
+        .EmptyTrash => a.dialog = .Delete { paths: [] }
+        .NewFolder => if showing == .Folder || showing == .Remote {
+            a.typed = tr("New folder")
+            a.dialog = .NewFolder
+            cmds.focus(dialog_field())
+        }
+        .NewFile => if showing == .Folder {
+            a.typed = "${tr("New text document")}.txt"
+            a.dialog = .NewFile
+            cmds.focus(dialog_field())
+        }
+        .Rename => a.ask_names(mut cmds)
+        .Undo => a.take_back(mut cmds)
+        .PickAll => {
+            for i in 0..a.panes[pane].tabs[at].rows.len() { a.panes[pane].tabs[at].pick(i, true) }
+        }
+        .PickNone => a.panes[pane].tabs[at].pick_none()
+        .PickOthers => for i in 0..a.panes[pane].tabs[at].rows.len() {
+            let on = a.panes[pane].tabs[at].picked[a.panes[pane].tabs[at].rows[i].to_u64()]
+            a.panes[pane].tabs[at].pick(i, !on)
+        }
+        .Dual => {
+            if a.panes.len() == 2 {
+                let _ = a.panes.remove(1 - pane) ?? Pane { tabs: [], at: 0 }
+                a.active = 0
+                a.comparing = false
+            } else {
+                let t = Tab.at(if showing == .Folder { folder } else { bytes_of(home_folder()) })
+                t.grid = a.settings.grid
+                a.panes.push(Pane { tabs: [t], at: 0 })
+                a.active = 1
+                a.read(1, false)
+            }
+            cmds.focus(list_id(a.active))
+        }
+        .Preview => {
+            a.settings.preview = !a.settings.preview
+            a.settings.save()
+        }
+        .Hidden => {
+            a.settings.hidden = !a.settings.hidden
+            a.settings.save()
+            for p in 0..a.panes.len() {
+                let k = a.panes[p].at
+                a.panes[p].tabs[k].arrange(a.settings.hidden)
+                a.scroll(p, a.panes[p].tabs[k].scroll)
+            }
+        }
+        .Theme => a.set(.Theme, if a.look().dark { 2 } else { 1 }, mut sh)
+        .Side => a.set(.Side, 9, mut sh)
+        .Relative => {
+            a.settings.relative = !a.settings.relative
+            a.settings.save()
+        }
+        .Grid | .Details => {
+            a.panes[pane].tabs[at].grid = act == .Grid
+            a.settings.grid = act == .Grid
+            a.settings.save()
+            a.reveal()
+        }
+        .Larger => a.zoom(1.12)
+        .Smaller => a.zoom(0.892857)
+        .Find => cmds.focus(filter_field())
+        .Search => {
+            a.typed = a.panes[pane].tabs[at].filter.clone()
+            a.dialog = .Search
+            cmds.focus(dialog_field())
+        }
+        .PathEdit => {
+            if a.path_edit.clone() is .Some(text) {
+                a.path_edit = .None
+                a.go_typed(text)
+                cmds.focus(list_id(pane))
+            } else {
+                a.path_edit = .Some(if showing == .Home || showing == .Settings || showing == .Tagged || showing == .Trash { "" } else { text_of(folder) })
+                cmds.focus(path_field())
+            }
+        }
+        .Extract => if showing == .Archive {
+            // (from inside an archive: what is picked, or all of the folder, to beside the archive)
+            let archive = a.panes[pane].tabs[at].archive.clone()
+            if picked.is_empty() { a.start("Extracting", .Extract { folder: bytes_of(parent_of(archive)), password: a.secret_for(archive), path: archive }, mut cmds) } else { a.put(picked, bytes_of(parent_of(archive)), .Copy, mut cmds) }
+        } else { for p in picked { if archive_kind(p) is .Some(_) { a.start("Extracting", .Extract { path: p.clone(), folder: bytes_of(parent_of(p)), password: a.secret_for(p) }, mut cmds) } } }
+        .Pack => if showing == .Folder && picked.len() > 0 {
+            let name = text_of(if picked.len() == 1 { leaf_of(picked[0]) } else { leaf_of(folder) })
+            // (one file loses its extension, a folder keeps its dots)
+            if picked.len() == 1 && !is_a_folder(picked[0]) { name = split_ext(name) }
+            a.typed = if name == "" { tr("Archive") } else { name }
+            a.typed3 = ""
+            a.way = 0
+            a.dialog = .Pack
+            cmds.focus(dialog_field())
+        }
+        .Sizes => a.start("Measuring…", .Sizes { root: a.whole_or_folder() }, mut cmds)
+        .Doubles => a.start("Comparing files", .Doubles { root: a.whole_or_folder() }, mut cmds)
+        .FolderSizes => {
+            let t: view Tab = a.panes[pane].tabs[at]
+            let wanted: Vec<std.bytes.Bytes> = []
+            if showing == .Folder { for i in t.rows { if t.list.entries[i.to_u64()].is_dir() { wanted.push(t.path_of(i.to_u64())) } } }
+            for p in wanted {
+                let key = text_of(p)
+                if a.folder_sizes.contains(key) { continue }
+                a.folder_sizes.insert(key, SIZE_WAITS)
+                a.jobs_out.push((.Look, .FolderSize { path: p.clone() }))
+            }
+        }
+        .Compare => {
+            if a.comparing {
+                a.comparing = false
+                a.mark([], [])
+                return
+            }
+            if a.panes.len() == 1 { a.do_act(.Dual, mut sh, mut cmds) }
+            a.comparing = true
+            a.compare()
+        }
+        .CompareDeep => {
+            if a.panes.len() == 1 { a.do_act(.Dual, mut sh, mut cmds) }
+            a.comparing = true
+            a.compare()
+            let first = a.panes[0].tabs[a.panes[0].at].path.clone()
+            let second = a.panes[1].tabs[a.panes[1].at].path.clone()
+            if is_a_folder(first) && is_a_folder(second) { a.start("Comparing files", .Compare { first, second }, mut cmds) }
+        }
+        .PickDifferent => {
+            let n = a.panes[pane].tabs[at].rows.len()
+            a.panes[pane].tabs[at].pick_none()
+            for r in 0..n {
+                let i = a.panes[pane].tabs[at].rows[r].to_u64()
+                if i < a.panes[pane].tabs[at].marks.len() { if a.panes[pane].tabs[at].marks[i] != .Same { a.panes[pane].tabs[at].pick(r, true) } }
+            }
+        }
+        .CopyAcross | .MoveAcross => if a.panes.len() == 2 {
+            let to = a.panes[1 - pane].tabs[a.panes[1 - pane].at].path.clone()
+            if showing_of(to) == .Folder || is_remote(to) { a.put(picked, to, if act == .CopyAcross { .Copy } else { .Move }, mut cmds) }
+        }
+        .Connect => {
+            a.typed = "sftp://"
+            a.typed3 = ""
+            a.dialog = .Connect
+            cmds.focus(dialog_field())
+        }
+        .Palette => {
+            a.typed = ""
+            a.choice = 0
+            a.dialog = .Palette
+            cmds.focus(dialog_field())
+        }
+        .Tasks => a.tasks = !a.tasks
+        .ClearTasks => a.past = []
+        .Terminal => if showing == .Folder { a.open_terminal(folder) }
+        .Hash => if !a.preview_of.is_empty() && a.sums is .None { a.jobs_out.push((.Look, .Hash { path: a.preview_of.clone() })) }
+        .Play => a.play()
+        .PageBefore | .PageAfter => {
+            let to = if act == .PageAfter { a.page + 1 } else { std.num.max(a.page, 2) - 1 }
+            if to == a.page || to > a.seen.pages || a.preview_of.is_empty() { return }
+            a.page = to
+            a.jobs_out.push((.Look, .Peek { path: a.preview_of.clone(), page: to }))
+        }
+        .Pin | .Unpin => {
+            let from_menu = if menu is .Some(m) { if m.kind == .Place { Option<u64>.Some(m.place) } else { Option<u64>.None } } else { Option<u64>.None }
+            let paths: Vec<std.bytes.Bytes> = if from_menu is .Some(k) { [a.places[k].path.clone()] } else if picked.is_empty() { [folder.clone()] } else { picked }
+            for p in paths {
+                let text = text_of(p)
+                if act == .Unpin {
+                    a.settings.pins.retain({ x => x != text })
+                    a.settings.servers.retain({ x => x != text })
+                } else if (is_a_folder(p) || is_remote(p)) && !a.settings.pins.contains(text) { a.settings.pins.push(text) }
+            }
+            a.settings.save()
+            a.places = find_places(a.settings)
+        }
+        .Eject => if menu is .Some(m) {
+            let path = text_of(a.places[m.place].path)
+            let fault = if a.places[m.place].group == .Network { run_quietly("gio", ["mount", "-u", "$path"], 30) } else { run_quietly("gio", ["mount", "-e", "$path"], 30) }
+            if fault != "" { a.tell(fault, true) } else { a.tell(tr("It can be taken out now"), false) }
+            a.places = find_places(a.settings)
+        }
+        .Desktop | .Dock => a.run_self(if act == .Desktop { "desktop" } else { "dock" })
+        .Cancel => a.stop = true
+        .Minimize => sh.minimize()
+        .Maximize => sh.maximize()
+        .Quit => cmds.quit()
+        .Escape => {
+            if was_open { return }
+            if a.tasks { a.tasks = false } else if !(a.dialog is .None) || a.path_edit is .Some(_) {
+                a.dialog = .None
+                a.path_edit = .None
+            } else if a.panes[pane].tabs[at].filter != "" {
+                a.panes[pane].tabs[at].filter = ""
+                a.panes[pane].tabs[at].arrange(a.settings.hidden)
+                a.reveal()
+            } else { a.panes[pane].tabs[at].pick_none() }
+            cmds.focus(list_id(pane))
+        }
+        .First | .Last | .PageUp | .PageDown => {
+            let t: view Tab = a.panes[pane].tabs[at]
+            let n = t.rows.len()
+            if n == 0 { return }
+            let page = std.num.max(1u64, whole(a.list_h(t) / a.line_h(t))) * a.columns(t)
+            let cursor = t.cursor
+            let to = match act {
+                .First => 0
+                .Last => n - 1
+                .PageUp => cursor - std.num.min(cursor, page)
+                _ => std.num.min(n - 1, cursor + page)
+            }
+            a.panes[pane].tabs[at].click(to, false, false)
+            a.reveal()
+        }
+    }
+}
+
+pub fn filter_field() -> ui.Id { body_id().child("card").child("tools").child("filter") }
+pub fn path_field() -> ui.Id { ui.key("root").child("main").child("nav").child("path") }
+pub fn dialog_child(name: str) -> ui.Id { ui.key("root").child("ask").child("card").child(name) }
+pub fn dialog_field() -> ui.Id { dialog_child("typed") }
+
+/// A name without its extension.
+fn split_ext(name: str) -> str {
+    let raw: [u8] = name
+    let at = ext_at(raw)
+    if at > 1 && at < name.len() { name[0..at - 1].clone() } else { name.clone() }
+}
+
+/// The picked folder, or the one on screen.
+fn App.whole_or_folder(a: App) -> std.bytes.Bytes needs { std.sys.Env } {
+    let t: view Tab = a.tab()
+    if (t.showing == .Folder || t.showing == .Found || t.showing == .Tagged) && t.single() is .Some(i) { if t.list.entries[i].is_dir() { return t.path_of(i) } }
+    if t.showing == .Folder || t.showing == .Found { t.path.clone() } else { bytes_of(home_folder()) }
+}
+
+fn App.new_tab(mut a: App, path: std.bytes.Bytes) needs { ActNeeds } {
+    let t = Tab.at(path)
+    t.grid = a.settings.grid
+    let pane = a.active
+    a.panes[pane].tabs.push(t)
+    a.panes[pane].at = a.panes[pane].tabs.len() - 1
+    a.read(pane, false)
+}
+
+/// Goes to a folder or into an archive, and opens any other file.
+fn App.go_or_open(mut a: App, path: std.bytes.Bytes) needs { ActNeeds } {
+    let showing = a.tab().showing
+    if showing_of(path) != .Folder && showing_of(path) != .Remote || is_a_folder(path) { return a.go(path) }
+    if is_remote(path) {
+        // (a row of a remote folder that is a file; a place of the sidebar is a folder)
+        let t: view Tab = a.tab()
+        let is_file = if showing == .Remote && t.single() is .Some(i) { same_path(t.path_of(i), path) && !t.list.entries[i].is_dir() } else { false }
+        if !is_file { return a.go(path) }
+        a.jobs_out.push((.Long, .NetOpen { secret: a.secret_for(path), url: path.clone() }))
+        a.running += 1
+        a.busy = tr("Opening…")
+        return
+    }
+    if look_at(path) is .None {
+        if split_archive(path) is .Some((archive, inside)) {
+            // a file inside an archive: a copy of it is opened
+            let folder = child_path(cache_folder(), "opened")
+            let _ = try std.os.mkdir_all(text_of(folder))
+            a.jobs_out.push((.Long, .Unpack { password: a.secret_for(archive), archive, items: [inside.clone()], inside: text_of(parent_of(inside)), folder, open: true }))
+            a.running += 1
+            a.busy = tr("Opening…")
+            return
+        }
+        return a.tell("${tr("File not found")}: ${text_of(path)}", true)
+    }
+    let ext = ext_of(path)
+    // (these are archives too, but whoever opens one wants the program)
+    let program = ext == "deb" || ext == "rpm" || ext == "jar" || ext == "apk"
+    if archive_kind(leaf_of(path)) is .Some(_) && !program { a.go(path) } else { a.open_file(path) }
+}
+
+fn whole_command(args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(args[0])
+    for i in 1..args.len() { std.sys.arg(mut c, args[i]) }
+    c
+}
+
+/// Starts a program that lives on when this window closes.
+fn start_apart(args: Vec<str>) -> bool needs { std.sys.Process } {
+    // (each system has its own way to start a program without waiting for its end)
+    let first: Vec<str> = if std.os.target() is .Linux { ["setsid", "-f"] } else if std.os.target() is .MacOs { ["sh", "-c", "\"$$@\" >/dev/null 2>&1 &", "sh"] } else { ["cmd.exe", "/c", "start", ""] }
+    if std.os.target() is .Windows {
+        // (the Explorer opens a file and says 1 for it; cmd would read signs in a name as orders)
+        if args[0] == "explorer.exe" { return try { std.sys.Process.run_status(whole_command(args))?.status is .Code { .. } } catch { std.sys.IoError { .. } => false } }
+        for a in args { for b in bytes_of(a).view_of() { if b == '&' || b == '|' || b == '<' || b == '>' || b == '^' || b == '%' || b == '"' { return false } } }
+    }
+    let c = std.sys.command(first[0])
+    for i in 1..first.len() { std.sys.arg(mut c, first[i]) }
+    for a in args { std.sys.arg(mut c, a) }
+    c.stdout = std.sys.Stream.Null
+    c.stderr = std.sys.Stream.Null
+    try { (std.sys.Process.run_status(c)?.status == .Code { code: 0 }) } catch { std.sys.IoError { .. } => false }
+}
+
+/// Opens a file with the program the desktop has for it.
+fn App.open_file(mut a: App, path: std.bytes.Bytes) needs { std.sys.Process, Words } {
+    let opener = if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "explorer.exe" } else { "xdg-open" }
+    let fine = start_apart([opener.clone(), text_of(path)])
+    let name = text_of(leaf_of(path))
+    if fine { a.tell("${tr("Opening…")} $name", false) } else { a.tell("${tr("Could not be opened")}: $name", true) }
+}
+
+/// A terminal in a folder: the one the user names in TERMINAL, or the first that is installed.
+fn App.open_terminal(mut a: App, folder: std.bytes.Bytes) needs { std.sys.Process, std.sys.Env, Words } {
+    let path = text_of(folder)
+    if std.os.target() is .MacOs {
+        let _ = start_apart(["open", "-a", "Terminal", path])
+        return
+    }
+    if std.os.target() is .Windows {
+        let _ = start_apart(["wt.exe", "-d", path])
+        return
+    }
+    let names: Vec<str> = []
+    if std.sys.Env.var_non_empty("TERMINAL") is .Some(t) { names.push(t) }
+    add_all(mut names, ["xdg-terminal-exec", "ptyxis", "kgx", "gnome-terminal", "konsole", "kitty", "alacritty", "foot", "wezterm", "ghostty", "xfce4-terminal", "xterm"])
+    for name in names { if has_tool(name) {
+        let args: Vec<str> = ["env", "-C", path.clone(), name.clone()]
+        if name == "ptyxis" { add_all(mut args, ["--new-window", "-d", path]) } else if name == "gnome-terminal" || name == "kgx" { args.push("--working-directory=$path") }
+        let _ = start_apart(args)
+        return
+    } }
+    a.tell(tr("No terminal is installed"), true)
+}
+
+/// Starts this program again with a command.
+fn App.run_self(mut a: App, what: str) needs { std.sys.Process, Words } {
+    let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return }
+    if !start_apart([me, what.clone()]) { a.tell(tr("Could not be started"), true) }
+}
+
+/// Plays the sound or film in the preview from where it stood, or lets it stand.
+fn App.play(mut a: App) {
+    if a.playing {
+        a.stop_play = true
+        a.playing = false
+        return
+    }
+    if a.seen.plays == 0 || a.preview_of.is_empty() { return }
+    let kind = media_kind(ext_of(a.preview_of))
+    let film = kind == .Film
+    let (w, h) = if a.picture is .Some((_, pw, ph)) { fitted(whole(pw), whole(ph), 640) } else { (640u64, 360u64) }
+    let sound = !film
+    for (name, _) in a.seen.facts { if name == "Sound" { sound = true } }
+    a.play_run += 1
+    a.playing = true
+    a.jobs_out.push((.Play, .Play { path: a.preview_of.clone(), film, sound, w: std.num.max(w / 2 * 2, 2), h: std.num.max(h / 2 * 2, 2), from: a.play_ms, run: a.play_run }))
+}
+
+/// Goes to a path typed by hand. `~` is the home folder; a path without a slash at its start is taken from the folder on screen.
+fn App.go_typed(mut a: App, text: str) needs { ActNeeds } {
+    let home = home_folder()
+    let t = plain_path(text.trim())
+    if t == "" { return }
+    if t == "~" || t.starts_with("~/") { t = "$home${t[1..t.len()]}" }
+    let path = if is_absolute(t) { bytes_of(t) } else { child_path(a.tab().path, t) }
+    if t.contains("://") { return a.go(bytes_of(t)) }
+    path = tidy_path(path, true)
+    if is_a_folder(path) { return a.go(path) }
+    if split_archive(path) is .Some(_) { return a.go(path) }
+    let Some(_) = look_at(path) else { return a.tell("${tr("Folder not found")}: $t", true) }
+    a.go(bytes_of(parent_of(path)))
+    a.pick_named(text_of(leaf_of(path)))
+}
+
+/// F2: one name in a box, or the rules for many.
+fn App.ask_names(mut a: App, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    let t: view Tab = a.tab()
+    if t.showing != .Folder && (t.showing != .Remote || t.picks > 1) || t.picks == 0 { return }
+    if t.single() is .Some(i) {
+        let old = t.list.name(i)
+        a.typed = old.clone()
+        a.dialog = .Rename { old }
+    } else {
+        let items: Vec<RenameItem> = []
+        for r in t.rows {
+            let i = r.to_u64()
+            if t.picked[i] { items.push(RenameItem { name: t.list.name(i), is_dir: t.list.entries[i].is_dir(), modified_ms: t.list.entries[i].modified_ms, created_ms: t.list.entries[i].created_ms }) }
+        }
+        a.renames = items
+        a.way = 0
+        a.typed = "{name}_{n:02}"
+        a.typed2 = ""
+        a.dialog = .RenameMany
+        a.name_all()
+    }
+    cmds.focus(dialog_field())
+}
+
+fn App.take_back(mut a: App, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    let Some(u) = a.undo.try_pop() else { return a.tell(tr("There is nothing to undo"), false) }
+    match u {
+        .Moves { done, what } => a.start(if what == "move" { "Undoing the move" } else { "Undoing the rename" }, .MoveBack { done: done.clone() }, mut cmds)
+        .Copies { done } => {
+            let paths: Vec<std.bytes.Bytes> = []
+            for d in done { paths.push(d.to.clone()) }
+            a.start("Undoing the copy", .Trash { paths }, mut cmds)
+        }
+        .Trashed { done } => {
+            let items: Vec<TrashedItem> = []
+            for d in done { items.push(TrashedItem { name: Trash.of_user().name_of(d.to), original: d.from.clone(), deleted: "", is_dir: if look_at(d.to) is .Some(s) { is_folder(s) } else { false }, size: 0 }) }
+            a.start("Undoing the trash", .Restore { items }, mut cmds)
+        }
+    }
+}
+
+/// What the list of all commands offers.
+pub enum Offer { Act { act: Act }, Path { path: std.bytes.Bytes } }
+pub struct PaletteItem { label: str, keys: str, line: Line, what: Offer }
+
+const PALETTE: [(str, str, Line, Act); 51] = [
+    ("New folder", "Ctrl+Shift+N", .FolderPlus, .NewFolder), ("New text document", "", .FilePlus, .NewFile), ("New tab", "Ctrl+T", .Plus, .NewTab), ("Close tab", "Ctrl+W", .X, .CloseTab)
+    ("Back", "Alt+Left", .ArrowLeft, .Back), ("Forward", "Alt+Right", .ArrowRight, .Ahead), ("Up one level", "Alt+Up", .ArrowUp, .Up), ("Home", "Alt+Home", .House, .Home), ("Refresh", "F5", .RefreshCw, .Reload)
+    ("Copy", "Ctrl+C", .Copy, .Copy), ("Cut", "Ctrl+X", .Scissors, .Cut), ("Paste", "Ctrl+V", .ClipboardPaste, .Paste), ("Copy path", "Ctrl+Shift+C", .Link, .CopyPath), ("Duplicate", "Ctrl+D", .Files, .Duplicate)
+    ("Rename", "F2", .TextCursorInput, .Rename), ("Move to the trash", "Del", .Trash, .Trash), ("Delete permanently", "Shift+Del", .Trash, .Delete), ("Undo", "Ctrl+Z", .Undo, .Undo)
+    ("Select all", "Ctrl+A", .SquareCheck, .PickAll), ("Select none", "", .Square, .PickNone), ("Invert selection", "Ctrl+I", .ArrowLeftRight, .PickOthers)
+    ("Search in subfolders", "Ctrl+Shift+F", .Search, .Search), ("Filter", "Ctrl+F", .ListFilter, .Find), ("Focus address bar", "Ctrl+L", .Globe, .PathEdit)
+    ("Details view", "Ctrl+1", .List, .Details), ("Grid view", "Ctrl+2", .LayoutGrid, .Grid), ("Zoom in", "Ctrl++", .ZoomIn, .Larger), ("Zoom out", "Ctrl+-", .ZoomOut, .Smaller)
+    ("Dual pane", "F3", .Columns, .Dual), ("Preview pane", "F4", .PanelRight, .Preview), ("Sidebar", "Ctrl+B", .PanelLeft, .Side), ("Show/hide hidden items", "Ctrl+H", .Eye, .Hidden)
+    ("Light / dark theme", "", .Moon, .Theme), ("Compare folders", "Ctrl+K", .GitCompare, .Compare), ("Compare folders by content", "", .GitCompare, .CompareDeep), ("Select what differs", "", .GitCompare, .PickDifferent)
+    ("Copy to other pane", "F6", .ArrowRight, .CopyAcross), ("Move to other pane", "Shift+F6", .ArrowRight, .MoveAcross), ("Extract here", "", .Archive, .Extract), ("Create archive…", "", .Archive, .Pack)
+    ("Calculate folder sizes", "", .ChartPie, .FolderSizes), ("Disk usage", "", .ChartPie, .Sizes), ("Find duplicate files", "", .Files, .Doubles), ("Connect to a server…", "", .Network, .Connect)
+    ("Open in terminal", "", .SquareTerminal, .Terminal), ("Calculate hash (MD5, SHA…)", "", .Hash, .Hash), ("Empty the trash…", "", .Trash, .EmptyTrash), ("Status Center", "Ctrl+J", .ListChecks, .Tasks)
+    ("Settings", "Ctrl+,", .Settings, .Settings), ("Dock", "", .AppWindow, .Dock), ("Desktop", "", .LayoutDashboard, .Desktop)
+]
+
+/// The commands and places that have all the typed words in their name.
+pub fn App.palette_items(a: App) -> Vec<PaletteItem> needs { Words } {
+    let out: Vec<PaletteItem> = []
+    let words: Vec<str> = []
+    for w in folded_text(a.typed, .Search).split(" ") { if w != "" { words.push(w.clone()) } }
+    for (label, keys, line, act) in PALETTE {
+        let shown = tr(label)
+        if has_words("${folded_text(shown, .Search)} ${folded_text(label, .Search)}", words) { out.push(PaletteItem { label: shown, keys: keys.clone(), line, what: .Act { act } }) }
+    }
+    for p in a.places { if has_words(folded_text(p.label, .Search), words) { out.push(PaletteItem { label: p.label.clone(), keys: "", line: p.line, what: .Path { path: p.path.clone() } }) } }
+    out
+}
+
+fn has_words(text: str, words: Vec<str>) -> bool {
+    for w in words { if !text.contains(w) { return false } }
+    true
+}

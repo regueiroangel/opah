@@ -1,0 +1,171 @@
+/// What the preview knows about a file: its picture, facts and first lines.
+namespace opah
+
+pub struct Seen {
+    picture: Option<Bitmap>
+    /// A name in English and what it is.
+    facts: Vec<(str, str)>
+    lines: Vec<str>
+    /// The language of `lines` for the colours.
+    language: str
+    /// What stands there when nothing else does.
+    note: str
+    pages: u64
+    /// Sound or film that can be played, and for how many seconds.
+    plays: u64
+}
+
+fn Seen.nothing(note: str) -> Seen { Seen { picture: .None, facts: [], lines: [], language: "", note: note.clone(), pages: 0, plays: 0 } }
+
+const PICTURE_SIDE: u64 = 1024
+
+/// Looks into a file. `page` counts from 1.
+pub fn look_into(path: [u8], page: u64) -> Seen needs { MediaNeeds } {
+    let s = look_at(path) ?? return Seen.nothing("The file is gone")
+    if !is_regular(s) { return Seen.nothing("") }
+    let out = Seen.nothing("")
+    if s.size == 0 { out.note = "Empty"; return out }
+    let name = text_of(path)
+    let kind = media_kind(ext_of(path))
+    match kind {
+        .Picture | .Vector => {
+            out.picture = picture_in(path, PICTURE_SIDE, 1)
+            if picture_size(path) is .Some((w, h)) { out.facts.push(("Dimensions", "$w × $h")) }
+            if ext_of(path) == "jpg" || ext_of(path) == "jpeg" {
+                if s.size < PICTURE_BYTES { if (try std.sys.Fs.read(name)) is .Ok(d) { for f in exif_of(d.view_of()).facts { out.facts.push(f.clone()) } } }
+            }
+        }
+        .Film | .Sound => {
+            film_facts(name, kind == .Film, mut out)
+            out.picture = picture_in(path, PICTURE_SIDE / 2, 1)
+        }
+        .Pdf => {
+            if run_tool("pdfinfo", ["$name"], 65536, 10) is .Some(said) {
+                let i = Said.of(said.view_of(), ":")
+                out.pages = whole_number(i.first("Pages"))
+                if out.pages > 0 { out.facts.push(("Pages", "${out.pages}")) }
+                for (key, label) in [("Title", "Title"), ("Author", "Author"), ("Page size", "Page size"), ("Encrypted", "Encrypted")] {
+                    let v = i.first(key)
+                    if v != "" && v != "no" { out.facts.push((label.clone(), v)) }
+                }
+            }
+            out.picture = picture_in(path, PICTURE_SIDE, page)
+        }
+        .Office | .Comic | .Font => out.picture = picture_in(path, PICTURE_SIDE, 1)
+        _ => {}
+    }
+    if kind != .Vector && (kind == .Text || kind == .Other) {
+        if archive_kind(leaf_of(path)) is .Some(_) { archive_facts(path, mut out) } else { first_lines(path, mut out) }
+    }
+    if out.picture is .None && out.lines.is_empty() && out.facts.is_empty() && kind != .Text && kind != .Other { out.note = "This file cannot be shown" }
+    out
+}
+
+/// The size of a picture, read from its head where the format is known.
+fn picture_size(path: [u8]) -> Option<(u64, u64)> needs { MediaNeeds } {
+    let d = head_of(path, 262144)
+    let b: [u8] = d.view_of()
+    if b.len > 24 && b[0] == 0x89 && b[1] == 'P' { return .Some((exif_u32(b, 16, true), exif_u32(b, 20, true))) }
+    if b.len > 10 && b[0] == 'G' && b[1] == 'I' { return .Some((exif_u16(b, 6, false), exif_u16(b, 8, false))) }
+    if b.len > 3 && b[0] == 0xFF && b[1] == 0xD8 { if jpeg_size(b) is .Some(s) { return .Some(s) } }
+    if ext_of(path) == "svg" { return .None }
+    let said = run_tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "default=nw=1", text_of(path)], 4096, 10) ?? return .None
+    let s = Said.of(said.view_of(), "=")
+    let (w, h) = (whole_number(s.first("width")), whole_number(s.first("height")))
+    if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+}
+
+/// The first bytes of a file, fewer where it is shorter, none where it cannot be read.
+pub fn head_of(path: [u8], most: u64) -> Vec<u8> needs { std.os.Libc } {
+    let head: Vec<u8> = Vec.filled(most, 0u8)
+    let n = try {
+        let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer let_go(move cwd)
+        let fd = cwd.open_at_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        defer close_file(move fd)
+        fd.pread(mut head.view_of_mut(), 0)?
+    } catch { std.os.Errno { .. } => 0 }
+    head.truncate(n)
+    head
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn clock_text(seconds: u64) -> str {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60)
+    if h > 0 { "$h:${two_digits(m)}:${two_digits(s)}" } else { "$m:${two_digits(s)}" }
+}
+
+fn film_facts(name: str, is_film: bool, mut out: Seen) needs { std.sys.Process } {
+    let said = run_tool("ffprobe", ["-v", "error", "-show_entries", "format=duration,bit_rate:format_tags=title,artist,album,date,genre,track:stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels", "-of", "default=nw=1", "$name"], 65536, 15) ?? return
+    let text = text_of(said.view_of())
+    let s = Said.of(text, "=")
+    out.plays = whole_number(s.first("duration"))
+    out.facts.push(("Duration", clock_text(out.plays)))
+    for (key, label) in [("TAG:title", "Title"), ("TAG:artist", "Artist"), ("TAG:album", "Album"), ("TAG:date", "Year"), ("TAG:genre", "Genre")] {
+        let v = s.first(key)
+        if v != "" { out.facts.push((label.clone(), v)) }
+    }
+    // (each stream says its codec's name first and then its kind)
+    let kinds: u64 = 0
+    for i in 0..s.keys.len() { if s.keys[i] == "codec_type" {
+        let codec = s.nth("codec_name", kinds)
+        kinds += 1
+        if s.values[i] == "video" && is_film {
+            out.facts.push(("Video", codec))
+        } else if s.values[i] == "audio" { out.facts.push(("Audio", codec)) }
+    } }
+    if is_film {
+        let (w, h) = (s.first("width"), s.first("height"))
+        if w != "" { out.facts.push(("Dimensions", "$w × $h")) }
+        let rate = s.first("r_frame_rate")
+        if (try rate.find("/")) is .Ok(at) {
+            let (a, b) = (whole_number(rate), whole_number(rate[at + 1..rate.len()].clone()))
+            if a > 0 && b > 0 { out.facts.push(("Frames per second", "${(a + b / 2) / b}")) }
+        }
+    } else {
+        let hz = whole_number(s.first("sample_rate"))
+        if hz > 0 { out.facts.push(("Sample rate", "$hz Hz")) }
+        let c = s.first("channels")
+        if c != "" { out.facts.push(("Channels", c)) }
+    }
+    let bits = whole_number(s.first("bit_rate"))
+    if bits > 0 { out.facts.push(("Bit rate", "${bits / 1000} kbit/s")) }
+}
+
+fn archive_facts(path: [u8], mut out: Seen) needs { MediaNeeds } {
+    let items = try { list_archive(path, "")? } catch { e => {
+        out.note = e.text()
+        return
+    } }
+    let files: u64 = 0
+    let bytes: u64 = 0
+    let locked = false
+    for i in items {
+        if !i.is_folder { files += 1 }
+        bytes += i.size
+        locked = locked || i.needs_password
+        if out.lines.len() < 200 { out.lines.push(if i.is_folder { "${i.path}/" } else { i.path.clone() }) }
+    }
+    out.facts.push(("Files", "$files"))
+    out.facts.push(("Unpacked size", size_text(bytes)))
+    if locked { out.facts.push(("Encrypted", "AES")) }
+}
+
+fn first_lines(path: [u8], mut out: Seen) needs { std.os.Libc } {
+    let head = head_of(path, 32768)
+    if head.is_empty() { out.note = "The file cannot be read"; return }
+    let text: str = ""
+    if head.len() > 2 && head[0] == 0xFF && head[1] == 0xFE { text = text_of_utf16(head.view_of()[2..head.len() & ~1u64]) } else {
+        for b in head { if b == 0 { return } }
+        text = text_of(head)
+    }
+    for line in text.lines() {
+        if out.lines.len() == 200 { break }
+        let flat = ui.field_single_line(line.replace("\t", "    "))
+        let cut = std.num.min(flat.len(), 240)
+        while cut > 0 && !flat.is_char_boundary(cut) { cut -= 1 }
+        out.lines.push(flat[0..cut].clone())
+    }
+    out.language = ext_of(path)
+}

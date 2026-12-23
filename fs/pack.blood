@@ -1,0 +1,549 @@
+/// Making archives: zip and 7z, locked with a password or not. The new archive grows on the disk under another name and gets its own
+/// when it is whole.
+namespace opah
+
+/// Everything that goes in: folders first, then files, each with its path in the archive.
+struct ToPack { folders: Vec<TreeItem>, files: Vec<TreeItem>, top: std.bytes.Bytes, bytes: u64 }
+
+fn gather_to_pack(paths: Vec<std.bytes.Bytes>, progress: Progress) -> ToPack needs { std.os.Libc, std.tasks.Tasks } fails { ArchiveFault } {
+    let g = ToPack { folders: [], files: [], top: bytes_of(parent_of(paths[0])), bytes: 0 }
+    for p in paths {
+        let Some(s) = look_at(p) else { fail ArchiveFault.Unreadable { code: std.os.ENOENT } }
+        if !is_folder(s) {
+            g.bytes += s.size
+            g.files.push(TreeItem.of(p, s))
+            continue
+        }
+        g.folders.push(TreeItem.of(p, s))
+        let t = gather_tree(p, true)
+        g.bytes += t.bytes
+        for f in t.folders { g.folders.push(f.clone()) }
+        for f in t.files { g.files.push(f.clone()) }
+    }
+    progress.expect(g.files.len(), g.bytes)
+    g
+}
+
+/// The path in the archive: from the folder the packed items lie in.
+fn ToPack.name(g: ToPack, path: [u8]) -> str { text_of(path[(if g.top.len() == 1 { 1 } else { g.top.len() + 1 })..path.len()]) }
+
+/// The content of a file, or where a link leads.
+fn open_to_pack(f: TreeItem) -> std.ReadMap needs { std.os.Libc, FilesSys } fails { ArchiveFault } {
+    try { if f.is_link() { std.ReadMap.from_bytes(read_link(f.path)?) } else { std.os.mmap_ro(text_of(f.path))? } } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+}
+
+/// `start` is what is only known at the end but stands at the front.
+struct NewFile { path: std.bytes.Bytes, part: std.bytes.Bytes, size: u64, start: Vec<u8> }
+
+fn NewFile.new(to: std.bytes.Bytes) -> NewFile { NewFile { path: to.clone(), part: part_path(to, std.perf.now_ns(), 0), size: 0, start: [] } }
+
+fn NewFile.write(mut n: NewFile, fd: i32, data: [u8]) needs { std.os.Libc } fails { ArchiveFault } {
+    try { std.os.write_raw_all(fd, data)? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+    n.size += data.len
+}
+
+/// Runs `fill` on the new file, and gives the file its name; a name that is taken gets a number.
+fn make_archive(to: std.bytes.Bytes, fill: |mut NewFile, i32| -> Option<ArchiveFault>) -> std.bytes.Bytes needs { std.os.Libc, FilesSys } fails { ArchiveFault } {
+    let new = NewFile.new(to)
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer let_go(move cwd)
+    let fd = try { cwd.open_at_bytes(new.part, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o644)? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+    defer close_file(move fd)
+    let fault = fill(mut new, fd.borrow().raw_fd())
+    if fault is .None && new.start.len() > 0 {
+        try { let _ = fd.pwrite(new.start.view_of(), 0)? } catch { std.os.Errno { code } => fault = .Some(.Unreadable { code }) }
+    }
+    let n: u64 = 0
+    while fault is .None {
+        let name = if n == 0 { to.clone() } else { child_path(parent_of(to), numbered_name(leaf_of(to), false, n)) }
+        let code = try { rename_new(new.part, name)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return name }
+        if code != std.os.EEXIST { fault = .Some(.Unreadable { code }) }
+        n += 1
+    }
+    let _ = try std.os.unlink_bytes(new.part)
+    if fault is .Some(f) { fail f }
+    fail ArchiveFault.NotRead
+}
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ArchiveFault } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+}
+
+/// Packs items that lie in one folder into a new archive, whose kind its name tells, and returns its path.
+pub fn create_archive(paths: Vec<std.bytes.Bytes>, to: std.bytes.Bytes, password: str, progress: Progress) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.tasks.Tasks, FilesSys } fails { ArchiveFault } {
+    let kind = archive_kind(leaf_of(to))
+    if kind is .Some(k) {
+        if k == .Zip || k == .Seven {
+            let g = gather_to_pack(paths, progress)?
+            return make_archive(to, { mut new, fd =>
+                try {
+                    if k == .Zip { pack_zip(g, mut new, fd, password, progress)? } else { pack_seven(g, mut new, fd, password, progress)? }
+                    .None
+                } catch { e => .Some(e) }
+            })?
+        }
+    }
+    fail ArchiveFault.NotRead
+}
+
+// Zip
+
+struct PackedFile { data: Vec<u8>, is_stored: bool, crc: u32, size: u64, fault: Option<ArchiveFault> }
+
+/// A file larger than this is stored as it is: it would have to be packed in memory.
+const ZIP_MOST_PACKED: u64 = 1073741824
+
+fn pack_file(f: TreeItem, salt: [u8], password: str) -> PackedFile needs { std.os.Libc, FilesSys } {
+    let p = PackedFile { data: [], is_stored: true, crc: 0, size: 0, fault: .None }
+    try {
+        let map = open_to_pack(f)?
+        defer shut(move map)
+        let plain = map.view_of()
+        p.size = plain.len
+        p.crc = std.hash.crc32(plain)
+        if plain.len <= ZIP_MOST_PACKED && plain.len > 0 {
+            let raw = std.compress.deflate.deflate(plain)
+            if raw.len() < plain.len {
+                p.is_stored = false
+                p.data = move raw
+            }
+        }
+        if p.is_stored && (password != "" || plain.len <= ZIP_MOST_PACKED) { p.data = plain.to_vec() }
+    } catch { e => p.fault = .Some(e) }
+    if password != "" && p.fault is .None {
+        let keys = zip_aes_keys(password, salt, 32)
+        let b: [u8] = p.data.view_of_mut()
+        count_lock(AesKey.new(keys.view_of()[0..32]), mut b)
+        let seal = std.crypto.hmac_sha1(keys.view_of()[32..64], p.data.view_of())
+        let all: Vec<u8> = Vec.with_capacity(p.data.len() + 28)
+        all.push_bytes(salt)
+        all.push_bytes(keys.view_of()[64..66])
+        all.push_bytes(p.data.view_of())
+        all.push_bytes(seal[0..10])
+        p.data = move all
+    }
+    p
+}
+
+fn pack_zip(g: ToPack, mut new: NewFile, fd: i32, password: str, progress: Progress) needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.tasks.Tasks, FilesSys } fails { ArchiveFault } {
+    let central: Vec<u8> = []
+    let count: u64 = 0
+    for f in g.folders {
+        let name = "${g.name(f.path)}/"
+        let head = zip_header(f, name, 0, 0, 0, 0, new.size, "", mut central)
+        new.write(fd, head.view_of())?
+        count += 1
+    }
+    let i: u64 = 0
+    while i < g.files.len() {
+        if progress.cancelled() { fail ArchiveFault.Unreadable { code: ECANCELED } }
+        // (as many at once as fit in memory)
+        let from = i
+        let bytes: u64 = 0
+        while i < g.files.len() && i - from < 512 && (i == from || bytes + g.files[i].size < 268435456) {
+            bytes += g.files[i].size
+            i += 1
+        }
+        let salts: Vec<u8> = if password == "" { [] } else { random_bytes((i - from) * 16)? }
+        let picks: Vec<u64> = []
+        for k in from..i { picks.push(k) }
+        let packed = std.tasks.par_map_dynamic(picks.view_of(), 1, { k =>
+            let r = pack_file(g.files[k], if password == "" { salts.view_of() } else { salts.view_of()[(k - from) * 16..(k - from) * 16 + 16] }, password)
+            progress.add(1, g.files[k].size)
+            r
+        })
+        for k in 0..packed.len() {
+            if std.mem.take(mut packed[k].fault) is .Some(e) { fail e }
+            let p: view PackedFile = packed[k]
+            let f: view TreeItem = g.files[from + k]
+            let method: u64 = if p.is_stored { 0 } else { 8 }
+            let by_hand = p.data.len() == 0 && p.size > 0
+            let head = zip_header(f, g.name(f.path), method, p.crc, if by_hand { p.size } else { p.data.len() }, p.size, new.size, password, mut central)
+            new.write(fd, head.view_of())?
+            if by_hand {
+                let map = open_to_pack(f)?
+                defer shut(move map)
+                if map.len() != p.size { fail ArchiveFault.Unreadable { code: std.os.EIO } }
+                new.write(fd, map.view_of())?
+            } else {
+                new.write(fd, p.data.view_of())?
+            }
+            count += 1
+        }
+    }
+    let at = new.size
+    let size = central.len()
+    let end: Vec<u8> = []
+    if count >= 0xffff || at >= 0xffffffff || size >= 0xffffffff {
+        end.push_u32_le(0x06064b50)
+        end.push_u64_le(44)
+        end.push_u16_le(0x31e)
+        end.push_u16_le(45)
+        end.push_u64_le(0)
+        end.push_u64_le(count)
+        end.push_u64_le(count)
+        end.push_u64_le(size)
+        end.push_u64_le(at)
+        end.push_u32_le(0x07064b50)
+        end.push_u32_le(0)
+        end.push_u64_le(at + size)
+        end.push_u32_le(1)
+    }
+    end.push_u32_le(CENTRAL_END)
+    end.push_u32_le(0)
+    let short = std.num.min<u64>(count, 0xffff).to_u16()
+    end.push_u16_le(short)
+    end.push_u16_le(short)
+    end.push_u32_le(std.num.min<u64>(size, 0xffffffff).to_u32())
+    end.push_u32_le(std.num.min<u64>(at, 0xffffffff).to_u32())
+    end.push_u16_le(0)
+    new.write(fd, central.view_of())?
+    new.write(fd, end.view_of())?
+}
+
+/// The header before a member; the one for the directory at the end is added to `central`.
+fn zip_header(f: TreeItem, name: str, method: u64, crc: u32, packed: u64, size: u64, at: u64, password: str, mut central: Vec<u8>) -> Vec<u8> needs { std.sys.Clock } {
+    let is_locked = password != ""
+    let is_big = packed >= 0xffffffff || size >= 0xffffffff
+    let raw: [u8] = name
+    let extra: Vec<u8> = []
+    // (the time in UTC, as the packed one is the clock on the wall in steps of two seconds)
+    extra.push_u16_le(0x5455)
+    extra.push_u16_le(5)
+    extra.push(1)
+    extra.push_u32_le((f.times[2] & 0xffffffff).to_u32())
+    if is_locked {
+        extra.push_u16_le(0x9901)
+        extra.push_u16_le(7)
+        extra.push_u16_le(2)
+        extra.push('A')
+        extra.push('E')
+        extra.push(3)
+        extra.push_u16_le(method.to_u16())
+    }
+    let common: Vec<u8> = []
+    common.push_u16_le(if is_big { 45 } else if is_locked { 51 } else { 20 })
+    common.push_u16_le(0x800 + (if is_locked { 1 } else { 0 }))
+    common.push_u16_le(if is_locked { 99 } else { method.to_u16() })
+    common.push_u32_le(dos_time(f.times[2]))
+    common.push_u32_le(if is_locked { 0 } else { crc })
+    common.push_u32_le(if is_big { 0xffffffff } else { packed.to_u32() })
+    common.push_u32_le(if is_big { 0xffffffff } else { size.to_u32() })
+    common.push_u16_le(raw.len.to_u16())
+    let head: Vec<u8> = []
+    head.push_u32_le(0x04034b50)
+    head.push_bytes(common.view_of())
+    head.push_u16_le((extra.len() + (if is_big { 20 } else { 0 })).to_u16())
+    head.push_bytes(raw)
+    if is_big {
+        head.push_u16_le(1)
+        head.push_u16_le(16)
+        head.push_u64_le(size)
+        head.push_u64_le(packed)
+    }
+    head.push_bytes(extra.view_of())
+    let far = at >= 0xffffffff
+    let wide: Vec<u8> = []
+    if is_big || far {
+        wide.push_u16_le(1)
+        wide.push_u16_le((if is_big { 16 } else { 0 }) + (if far { 8 } else { 0 }))
+        if is_big {
+            wide.push_u64_le(size)
+            wide.push_u64_le(packed)
+        }
+        if far { wide.push_u64_le(at) }
+    }
+    central.push_u32_le(CENTRAL_ENTRY)
+    central.push_u16_le(0x31e)
+    central.push_bytes(common.view_of())
+    central.push_u16_le((extra.len() + wide.len()).to_u16())
+    central.push_u16_le(0)
+    central.push_u16_le(0)
+    central.push_u16_le(0)
+    central.push_u32_le((f.mode << 16) | (if f.mode & S_IFMT == 0x4000 { 0x10 } else { 0 }))
+    central.push_u32_le(if far { 0xffffffff } else { at.to_u32() })
+    central.push_bytes(raw)
+    central.push_bytes(wide.view_of())
+    central.push_bytes(extra.view_of())
+    head
+}
+
+// 7z
+
+/// Files are packed together up to this size: a larger piece packs better, a smaller one opens faster.
+const SEVEN_SOLID: u64 = 67108864
+/// Each processor works on so much.
+const SEVEN_PIECE: u64 = 4194304
+
+fn push_number(mut out: Vec<u8>, v: u64) {
+    let first: u64 = 0
+    let mask: u64 = 0x80
+    let n: u64 = 0
+    while n < 8 {
+        if v < 1u64 << (7 * (n + 1)) {
+            first |= v >> (8 * n)
+            break
+        }
+        first |= mask
+        mask = mask >> 1
+        n += 1
+    }
+    out.push(first.to_u8())
+    for i in 0..n { out.push(((v >> (8 * i)) & 255).to_u8()) }
+}
+
+/// The LZMA2 chunks in what the xz package makes, without the mark at their end.
+fn lzma2_chunks(piece: [u8]) -> Vec<u8> {
+    let all = xz.compress_with(piece, xz.EncodeOptions { check: .None })
+    let b: [u8] = all.view_of()
+    let head = (b[12].to_u64() + 1) * 4
+    let r = SevenReader { data: b[14..12 + head].to_vec(), at: 0 }
+    let size = r.leb() ?? 1
+    b[12 + head..12 + head + size - 1].to_vec()
+}
+
+/// The dictionary the xz package uses, as LZMA2 writes it: 256 KB.
+const SEVEN_DICT: u8 = 12
+
+struct SevenLock { key: AesKey, iv: Vec<u8>, last: Vec<u8>, held: Vec<u8> }
+
+fn SevenLock.lock(mut l: SevenLock, data: [u8], is_end: bool) -> Vec<u8> {
+    l.held.push_bytes(data)
+    if is_end { while l.held.len() % 16 != 0 { l.held.push(0) } }
+    let n = l.held.len() / 16 * 16
+    let out = l.held.view_of()[0..n].to_vec()
+    let b: [u8] = out.view_of_mut()
+    lock_chain(l.key, l.last.view_of(), mut b)
+    if n > 0 { l.last = out.view_of()[n - 16..n].to_vec() }
+    let rest = l.held.view_of()[n..l.held.len()].to_vec()
+    l.held = move rest
+    out
+}
+
+struct SevenPart { packed: u64, before_lock: u64, size: u64, files: u64, iv: Vec<u8> }
+
+fn pack_seven(g: ToPack, mut new: NewFile, fd: i32, password: str, progress: Progress) needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, FilesSys } fails { ArchiveFault } {
+    let zeros: Vec<u8> = Vec.filled(32, 0u8)
+    new.write(fd, zeros.view_of())?
+    let key: Option<AesKey> = if password == "" { .None } else { .Some(AesKey.new(seven_key(password, [], 19))) }
+    let full: Vec<u64> = []
+    for i in 0..g.files.len() { if g.files[i].size > 0 { full.push(i) } }
+    // (files of one kind next to each other pack better)
+    let kinds: Vec<str> = []
+    for i in full {
+        let p = g.files[i].path.view_of()
+        kinds.push("${lower_text(text_of(leaf_of(p)[ext_at(leaf_of(p))..leaf_of(p).len()]))}")
+    }
+    let turn: Vec<u64> = []
+    for i in 0..full.len() { turn.push(i) }
+    turn.sort_by { a, b => if kinds[a] == kinds[b] { std.Ord.cmp(full[a], full[b]) } else { std.Ord.cmp(kinds[a], kinds[b]) } }
+    let order: Vec<u64> = []
+    for t in turn { order.push(full[t]) }
+    let parts: Vec<SevenPart> = []
+    let sizes: Vec<u64> = []
+    let crcs: Vec<u32> = []
+    let i: u64 = 0
+    let width = std.num.max<u64>(std.tasks.Tasks.width(), 1) * 2
+    while i < order.len() {
+        let part = SevenPart { packed: 0, before_lock: 0, size: 0, files: 0, iv: if password == "" { [] } else { random_bytes(16)? } }
+        let lock: Option<SevenLock> = if key is .Some(k) { .Some(SevenLock { key: k, iv: part.iv.clone(), last: part.iv.clone(), held: [] }) } else { .None }
+        let pieces: Vec<Vec<u8>> = [[]]
+        let from = new.size
+        loop {
+            let is_end = i == order.len() || part.files > 0 && part.size + g.files[order[i]].size > SEVEN_SOLID
+            if !is_end {
+                let map = open_to_pack(g.files[order[i]])?
+                defer shut(move map)
+                let data = map.view_of()
+                let at: u64 = 0
+                while at < data.len {
+                    if progress.cancelled() { fail ArchiveFault.Unreadable { code: ECANCELED } }
+                    let last = pieces.len() - 1
+                    let n = std.num.min<u64>(SEVEN_PIECE - pieces[last].len(), data.len - at)
+                    pieces[last].push_bytes(data[at..at + n])
+                    at += n
+                    progress.add(0, n)
+                    if pieces[last].len() == SEVEN_PIECE {
+                        if pieces.len() == width {
+                            write_seven_pieces(mut pieces, mut new, fd, mut lock, mut part, false)?
+                        }
+                        pieces.push([])
+                    }
+                }
+                sizes.push(data.len)
+                crcs.push(std.hash.crc32(data))
+                part.size += data.len
+                part.files += 1
+                progress.add(1, 0)
+                i += 1
+                continue
+            }
+            write_seven_pieces(mut pieces, mut new, fd, mut lock, mut part, true)?
+            break
+        }
+        part.packed = new.size - from
+        parts.push(part)
+    }
+    let head = seven_header(g, order, parts, sizes, crcs)
+    let at = new.size - 32
+    if key is .Some(k) {
+        // The names are locked too.
+        let iv = random_bytes(16)?
+        let chunks: Vec<u8> = lzma2_chunks(head.view_of())
+        chunks.push(0)
+        let part = SevenPart { packed: 0, before_lock: chunks.len(), size: head.len(), files: 1, iv: iv.clone() }
+        let lock = SevenLock { key: k, iv: iv.clone(), last: iv, held: [] }
+        let locked = lock.lock(chunks.view_of(), true)
+        part.packed = locked.len()
+        new.write(fd, locked.view_of())?
+        let outer: Vec<u8> = [23]
+        push_seven_streams(mut outer, at, [part], .Some(std.hash.crc32(head.view_of())))
+        outer.push(0)
+        head = move outer
+        at = new.size - 32
+    }
+    new.write(fd, head.view_of())?
+    let start: Vec<u8> = []
+    start.push_u64_le(at)
+    start.push_u64_le(head.len())
+    start.push_u32_le(std.hash.crc32(head.view_of()))
+    let mark: Vec<u8> = [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 4]
+    mark.push_u32_le(std.hash.crc32(start.view_of()))
+    mark.push_bytes(start.view_of())
+    new.start = move mark
+}
+
+fn write_seven_pieces(mut pieces: Vec<Vec<u8>>, mut new: NewFile, fd: i32, mut lock: Option<SevenLock>, mut part: SevenPart, is_end: bool) needs { std.os.Libc, std.tasks.Tasks } fails { ArchiveFault } {
+    let packed = std.tasks.par_map_dynamic(pieces.view_of(), 1, { p => if p.len() == 0 { Vec.new<u8>() } else { lzma2_chunks(p.view_of()) } })
+    pieces.clear()
+    if is_end { packed.push([0]) }
+    for k in 0..packed.len() {
+        part.before_lock += packed[k].len()
+        if std.mem.take(mut lock) is .Some(l) {
+            new.write(fd, l.lock(packed[k].view_of(), is_end && k + 1 == packed.len()).view_of())?
+            lock = .Some(l)
+        } else {
+            new.write(fd, packed[k].view_of())?
+        }
+    }
+}
+
+/// The list of the packed streams and of how each was packed.
+fn push_seven_streams(mut out: Vec<u8>, from: u64, parts: Vec<SevenPart>, crc: Option<u32>) {
+    out.push(6)
+    push_number(mut out, from)
+    push_number(mut out, parts.len())
+    out.push(9)
+    for p in parts { push_number(mut out, p.packed) }
+    out.push(0)
+    out.push(7)
+    out.push(11)
+    push_number(mut out, parts.len())
+    out.push(0)
+    for p in parts {
+        out.push(if p.iv.len() > 0 { 2 } else { 1 })
+        out.push_bytes([0x21u8, 0x21u8, 1u8, SEVEN_DICT])
+        if p.iv.len() > 0 {
+            // AES-256, with a key of 2^19 rounds and 16 bytes to start with; the unpacker reads what this one gives.
+            out.push_bytes([0x24u8, 0x06u8, 0xF1u8, 0x07u8, 0x01u8, 18u8, 0x53u8, 0x0Fu8])
+            out.push_bytes(p.iv.view_of())
+            out.push(0)
+            out.push(1)
+        }
+    }
+    out.push(12)
+    for p in parts {
+        push_number(mut out, p.size)
+        if p.iv.len() > 0 { push_number(mut out, p.before_lock) }
+    }
+    if crc is .Some(c) {
+        out.push(10)
+        out.push(1)
+        out.push_u32_le(c)
+    }
+    out.push(0)
+}
+
+fn push_bits(mut out: Vec<u8>, bits: Vec<bool>) {
+    let b: u8 = 0
+    for i in 0..bits.len() {
+        if bits[i] { b |= 0x80u8 >> (i % 8).to_u8() }
+        if i % 8 == 7 || i + 1 == bits.len() {
+            out.push(b)
+            b = 0
+        }
+    }
+}
+
+fn seven_header(g: ToPack, order: Vec<u64>, parts: Vec<SevenPart>, sizes: Vec<u64>, crcs: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    if parts.len() > 0 {
+        out.push(4)
+        push_seven_streams(mut out, 0, parts, .None)
+        out.push(8)
+        out.push(13)
+        for p in parts { push_number(mut out, p.files) }
+        out.push(9)
+        let k: u64 = 0
+        for p in parts {
+            for i in 0..p.files { if i + 1 < p.files { push_number(mut out, sizes[k + i]) } }
+            k += p.files
+        }
+        out.push(10)
+        out.push(1)
+        for c in crcs { out.push_u32_le(c) }
+        out.push(0)
+        out.push(0)
+    }
+    // (first what has content, in the order of the streams, then the empty files and the folders)
+    let all: Vec<TreeItem> = []
+    let is_empty: Vec<bool> = []
+    let is_file: Vec<bool> = []
+    for i in order {
+        all.push(g.files[i].clone())
+        is_empty.push(false)
+    }
+    for f in g.files {
+        if f.size == 0 {
+            all.push(f.clone())
+            is_empty.push(true)
+            is_file.push(true)
+        }
+    }
+    for f in g.folders {
+        all.push(f.clone())
+        is_empty.push(true)
+        is_file.push(false)
+    }
+    out.push(5)
+    push_number(mut out, all.len())
+    if is_file.len() > 0 {
+        out.push(14)
+        push_number(mut out, (all.len() + 7) / 8)
+        push_bits(mut out, is_empty)
+        out.push(15)
+        push_number(mut out, (is_file.len() + 7) / 8)
+        push_bits(mut out, is_file)
+    }
+    let names: Vec<u8> = []
+    let times: Vec<u8> = []
+    let marks: Vec<u8> = []
+    for f in all {
+        names.push_bytes(utf16_of(g.name(f.path)).view_of())
+        names.push_u16_le(0)
+        times.push_u64_le((f.times[2] + 11644473600).to_u64() * 10000000 + (f.times[3] / 100).to_u64())
+        marks.push_u32_le((f.mode << 16) | 0x8000 | (if f.mode & S_IFMT == 0x4000 { 0x10 } else { 0x20 }))
+    }
+    for t in 0..3 {
+        let body: view Vec<u8> = if t == 0 { names } else if t == 1 { times } else { marks }
+        out.push(if t == 0 { 17 } else if t == 1 { 20 } else { 21 })
+        push_number(mut out, body.len() + (if t == 0 { 1 } else { 2 }))
+        if t > 0 { out.push(1) }
+        out.push(0)
+        out.push_bytes(body.view_of())
+    }
+    out.push(0)
+    out.push(0)
+    out
+}

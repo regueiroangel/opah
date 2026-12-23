@@ -1,0 +1,106 @@
+A folder cannot go into itself	文件夹不能放入自身
+A name cannot end with a dot or a space	名称不能以句点或空格结尾
+All commands…	所有命令…
+An item is no longer there	有一个项目已不存在
+Another item gets the same name	另一个项目会得到相同的名称
+Aperture	光圈
+Ask before anything is deleted permanently	永久删除前先询问
+Bit rate	比特率
+Blood	血色
+Bluetooth	蓝牙
+Close the desktop	关闭桌面
+Close the dock	关闭程序坞
+Command or place	命令或位置
+Compare folders	比较文件夹
+Compare folders by content	按内容比较文件夹
+Compared	已比较
+Comparing files	正在比较文件
+Connect to a server	连接到服务器
+Connect to a server…	连接到服务器…
+Control center	控制中心
+Convert to	转换为
+Convert to…	转换为…
+Converted	已转换
+Converting	正在转换
+Copied	已复制
+Copy the items to this computer first	请先将项目复制到此电脑
+Creating	正在创建
+Dates as time passed	以经过的时间显示日期
+Duplicate files	重复文件
+Empty the trash?	清空回收站？
+Emptying the trash	正在清空回收站
+Encrypted	已加密
+Ethernet	以太网
+Exposure	曝光
+Extracted	已解压
+Files whose name starts with a dot	名称以点开头的文件
+Find duplicate files	查找重复文件
+Focal length	焦距
+Folders with the same name are joined. What should happen to the files?	同名文件夹将合并。文件如何处理？
+Genre	流派
+In the grid; Ctrl and the wheel change it too	用于网格；Ctrl 加滚轮也可更改
+It can be taken out now	现在可以取出
+It is not there	不在那里
+Items cannot be taken out of an archive	不能从压缩包中移除项目
+Items cannot go into an archive: pack them anew	不能向压缩包添加项目：请重新打包
+Maximize	最大化
+Minimize	最小化
+Moved	已移动
+Moved to the trash	已移到回收站
+New tabs show pictures in place of rows	新标签页显示图片而不是行
+No differences	没有差异
+No item has this tag yet	还没有项目带有此标签
+No terminal is installed	未安装终端
+Nothing to convert to: select pictures, films, songs or documents	没有可转换的内容：请选择图片、视频、歌曲或文档
+Open folders as a grid	以网格打开文件夹
+Page size	页面大小
+Password (empty: SSH key or guest)	密码（留空：SSH 密钥或访客）
+Password (optional, AES-256)	密码（可选，AES-256）
+Pictures, films, songs, documents and fonts show what is in them	图片、视频、歌曲、文档和字体显示其内容
+Pinned folders, drives, servers and tags	固定的文件夹、驱动器、服务器和标签
+Regex	正则表达式
+Renaming	正在重命名
+Restored	已还原
+Restoring	正在还原
+Right-click an app to pin it	右键单击应用即可固定
+Search apps, files and the web	搜索应用、文件和网页
+Searching	正在搜索
+Select what differs	选择不同之处
+Space taken by the copies: {}	副本占用的空间：{}
+System follows the desktop, Black is for OLED screens	“系统”跟随桌面，“黑色”适合 OLED 屏幕
+Taken	拍摄时间
+Taken back	已撤销
+The archive is damaged or of an unknown kind	压缩包已损坏或类型未知
+The archive is too large	压缩包太大
+The archive names a path outside its folder	压缩包指向其文件夹之外的路径
+The archive needs a password	压缩包需要密码
+The connection was lost	连接已断开
+The file cannot be read	无法读取文件
+The folder has another item with this name	文件夹中已有同名项目
+The other machine wants a password or a key	对方计算机需要密码或密钥
+The other side answered something else	对方给出了意外的答复
+The other side refused	对方拒绝了
+The other side speaks no SFTP	对方不支持 SFTP
+The pane on the right with the picture and the facts of the selected file	右侧窗格显示所选文件的图片和信息
+The sound could not be played	无法播放声音
+There is nothing to undo	没有可撤销的操作
+These items are in the trash; Shift+Delete deletes them permanently	这些项目在回收站中；Shift+Delete 将永久删除
+These items cannot go to the trash	这些项目无法移到回收站
+This file cannot be shown	无法显示此文件
+This is no address	这不是地址
+This is no address of a server	这不是服务器地址
+Trash emptied	回收站已清空
+Undoing the copy	正在撤销复制
+Undoing the move	正在撤销移动
+Undoing the rename	正在撤销重命名
+Undoing the trash	正在从回收站取回
+Used for selection, icons and buttons	用于选择、图标和按钮
+User name	用户名
+Words, *.pdf, ext:jpg,png or a pattern like img-?.png	词语、*.pdf、ext:jpg,png 或 img-?.png 这样的模式
+based on rustyfiles by Özer Güzel	基于 Özer Güzel 的 rustyfiles
+different	不同
+only here	仅此处有
+{a} free of {b}	{b} 中 {a} 可用
+{} File	{} 文件
+{} items already exist here	此处已有 {} 个项目
+“5 min ago” for a week, then the date	一周内显示“5 分钟前”，之后显示日期

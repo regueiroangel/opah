@@ -1,0 +1,119 @@
+/// Walking a folder tree with one worker per core. A worker keeps the subfolders it finds and gives them away only while others
+/// have nothing to do, so the shared queue is asked rarely.
+namespace opah
+
+pub struct WalkJob {
+    pub path: std.bytes.Bytes
+    /// What the visitor said of this folder when it was an item of its parent (see [[Step.Enter]]); 0 for the root.
+    pub mark: u64
+    /// The place of this folder in the walk. A folder comes after its parent.
+    pub seq: u64
+}
+
+/// An item of a folder, as the listing tells it: `dtype` is the kernel's DT_ value, 0 where the file system does not say.
+@derive(Copy)
+pub struct ItemKind { pub dtype: u8 }
+
+pub fn ItemKind.is_dir(k: ItemKind) -> bool { k.dtype == 4 }
+pub fn ItemKind.is_link(k: ItemKind) -> bool { k.dtype == 10 }
+
+@derive(Copy)
+pub enum Step {
+    Skip
+    /// Walk this folder too, with this mark on its job.
+    Enter { mark: u64 }
+}
+
+/// What to do with each item of a walk. Every worker has a visitor of its own; [[walk_tree]] returns them all.
+pub trait Visitor {
+    /// A visitor for one more worker, with nothing found yet.
+    fn fresh(v: Self) -> Self from {}
+    /// Whether [[Visitor.item]] needs the size and dates of this item. Asking costs a system call.
+    fn asks(v: Self, name: [u8], kind: ItemKind) -> bool
+    fn item(mut v: Self, folder: WalkJob, name: [u8], kind: ItemKind, stx: Option<std.os.StatxBuf>) -> Step
+    /// All items of the folder were seen.
+    fn end(mut v: Self, folder: WalkJob)
+    /// The folder could not be opened or read.
+    fn unreadable(mut v: Self)
+}
+
+// (measured on btrfs with 16 threads: with more than 8 the kernel spends the time on its own locks)
+const MOST_WORKERS: u64 = 8
+const WALK_BYTES: u64 = 65536
+
+/// Walks the tree under `root`. Stops early when the surrounding scope is cancelled.
+pub fn walk_tree<V: Visitor + std.Portable + std.Shareable>(root: [u8], visitor: V) -> Vec<V> needs { std.os.Libc, std.tasks.Tasks } {
+    let queue: std.sync.Channel<WalkJob> = std.sync.Channel.unbounded()
+    defer (move queue).release()
+    // folders found and not yet walked
+    let open = std.sync.Atomic.new(1u64)
+    let next = std.sync.Atomic.new(0u64)
+    let first = std.bytes.Bytes.new()
+    first.push_bytes(root)
+    let _ = queue.send(WalkJob { path: first, mark: 0, seq: 0 })
+    let workers = std.num.min(std.tasks.Tasks.width(), MOST_WORKERS)
+    std.tasks.run_workers(workers, { _w =>
+        let v = visitor.fresh()
+        let buffer = std.bytes.Bytes.new()
+        let subfolders: Vec<WalkJob> = []
+        let mine: Vec<WalkJob> = []
+        loop {
+            let job = match mine.try_pop() {
+                .Some(j) => j
+                .None => match next_job(queue) {
+                    .Some(j) => j
+                    .None => break
+                }
+            }
+            if !std.tasks.scope_cancelled() {
+                job.seq = next.fetch_add(1, .Relaxed)
+                walk_one(job, mut v, mut buffer, mut subfolders)
+            }
+            if subfolders.len() > 0 { let _ = open.fetch_add(subfolders.len(), .Relaxed) }
+            while subfolders.try_pop() is .Some(sub) {
+                if queue.len() < workers { let _ = queue.send(move sub) } else { mine.push(move sub) }
+            }
+            if open.fetch_sub(1, .AcqRel) == 1 { queue.close() }
+        }
+        v
+    })
+}
+
+fn next_job(queue: std.sync.Channel<WalkJob>) -> Option<WalkJob> { try { .Some(queue.recv()?) } catch { std.sync.ChannelClosed {} => .None } }
+
+/// Type, inode, links, size, blocks and dates.
+const WALK_MASK: u32 = STAT_MASK | 4 | 0x20 | 0x100 | 0x400
+
+fn walk_one<V: Visitor>(job: WalkJob, mut v: V, mut buffer: std.bytes.Bytes, mut subfolders: Vec<WalkJob>) needs { std.os.Libc } {
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow_bytes(job.path)?
+        defer (move dir).close_quiet()
+        let cursor = std.os.DirCursor.new()
+        let stx = std.os.zero_statx()
+        while cursor.read_chunk(dir, mut buffer, WALK_BYTES)? {
+            while cursor.next_in_chunk(buffer)? is .Some(d) {
+                let name = buffer.view_range(d.name_off, d.name_off + d.name_len)
+                let kind = ItemKind { dtype: d.dtype }
+                let step = if d.dtype == 0 || v.asks(name, kind) {
+                    let known = try { stat_in(dir, buffer, d.name_off, d.name_len, WALK_MASK, mut stx)?; true } catch { std.os.Errno { .. } => false }
+                    if known { v.item(job, name, ItemKind { dtype: ((stx.mode.to_u32() & S_IFMT) >> 12).to_u8() }, .Some(stx)) } else { v.item(job, name, kind, .None) }
+                } else {
+                    v.item(job, name, kind, .None)
+                }
+                if step is .Enter { mark } { subfolders.push(WalkJob { path: child_path(job.path, name), mark, seq: 0 }) }
+            }
+        }
+        v.end(job)
+    } catch {
+        std.os.Errno { .. } => v.unreadable()
+    }
+}
+
+/// The path of an item of a folder.
+pub fn child_path(dir: [u8], name: [u8]) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 2)
+    p.push_bytes(dir)
+    if dir.len() == 0 || dir[dir.len() - 1] != '/' { p.push_byte('/') }
+    p.push_bytes(name)
+    p
+}

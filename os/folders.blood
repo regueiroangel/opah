@@ -1,0 +1,19 @@
+/// Where a program keeps things for its user, as each system wants it.
+namespace opah
+
+pub fn home_folder() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return plain_path(std.sys.Env.var_non_empty("USERPROFILE") ?? "C:/") }
+    std.sys.Env.var_non_empty("HOME") ?? "/"
+}
+
+/// `name` is the variable that moves the folder on Linux; it is obeyed everywhere.
+fn user_folder(name: str, linux: str, mac: str, windows: str) -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var(name) ?? ""
+    if is_absolute(given) { return plain_path(given) }
+    if std.os.target() is .Windows { return plain_path(std.sys.Env.var_non_empty(windows) ?? "${home_folder()}/AppData/Local") }
+    "${home_folder()}/${if std.os.target() is .MacOs { mac } else { linux }}"
+}
+
+pub fn config_folder() -> str needs { std.sys.Env } { user_folder("XDG_CONFIG_HOME", ".config", "Library/Preferences", "APPDATA") }
+pub fn data_home() -> str needs { std.sys.Env } { user_folder("XDG_DATA_HOME", ".local/share", "Library/Application Support", "LOCALAPPDATA") }
+pub fn cache_home() -> str needs { std.sys.Env } { user_folder("XDG_CACHE_HOME", ".cache", "Library/Caches", "LOCALAPPDATA") }

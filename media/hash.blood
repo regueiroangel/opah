@@ -1,0 +1,46 @@
+/// Sums of files, to compare a download with what its page says.
+namespace opah
+
+pub struct Sums { md5: str, sha1: str, sha256: str, sha512: str, crc32: str }
+
+fn hex_of(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len * 2)
+    let signs: [u8] = "0123456789abcdef"
+    for b in d {
+        out.push_byte(signs[(b >> 4).to_u64()])
+        out.push_byte(signs[(b & 15).to_u64()])
+    }
+    text_of(out)
+}
+
+/// All sums at once, each on a thread of its own.
+pub fn sums_of(path: [u8]) -> Sums needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let map = std.os.mmap_ro(text_of(path))?
+    defer shut(move map)
+    let d = map.view_of()
+    let s = Sums { md5: "", sha1: "", sha256: "", sha512: "", crc32: "" }
+    scope {
+        let a = fork { hex_of(std.crypto.md5(d)) }
+        let b = fork { hex_of(std.crypto.sha1(d)) }
+        let c = fork { hex_of(std.crypto.sha256(d)) }
+        let e = fork { hex_of(std.crypto.sha512(d)) }
+        let crc = std.hash.crc32_from(0, d)
+        s.crc32 = hex_of([(crc >> 24).to_u8(), (crc >> 16).to_u8(), (crc >> 8).to_u8(), crc.to_u8()])
+        s.md5 = a.join_ok()
+        s.sha1 = b.join_ok()
+        s.sha256 = c.join_ok()
+        s.sha512 = e.join_ok()
+    }
+    s
+}
+
+/// Which sum a pasted text is, "" when it is none of them.
+pub fn Sums.names(s: Sums, wanted: str) -> str {
+    let w = std.text.lower(wanted.trim())
+    if w == s.md5 { return "MD5" }
+    if w == s.sha1 { return "SHA-1" }
+    if w == s.sha256 { return "SHA-256" }
+    if w == s.sha512 { return "SHA-512" }
+    if w == s.crc32 { return "CRC-32" }
+    ""
+}

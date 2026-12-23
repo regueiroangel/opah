@@ -1,0 +1,82 @@
+/// A folder's items. Names lie end to end in one buffer and an item is 40 plain bytes, so a listing of 100,000 items is two
+/// allocations (rustyfiles: two strings and a 100-byte record for each).
+namespace opah
+
+@derive(Copy)
+pub struct Entry {
+    pub name_at: u32,
+    pub name_len: u16,
+    pub flags: u16,
+    /// 0 for a folder.
+    pub size: u64,
+    pub modified_ms: i64,
+    pub created_ms: i64,
+    pub mode: u32,
+}
+
+pub const IS_DIR: u16 = 1
+pub const IS_LINK: u16 = 2
+pub const IS_HIDDEN: u16 = 4
+/// A device, a socket or a pipe.
+pub const IS_SPECIAL: u16 = 8
+
+pub fn Entry.is_dir(e: Entry) -> bool { e.flags & IS_DIR != 0 }
+pub fn Entry.is_link(e: Entry) -> bool { e.flags & IS_LINK != 0 }
+pub fn Entry.is_hidden(e: Entry) -> bool { e.flags & IS_HIDDEN != 0 }
+
+pub struct Listing {
+    pub names: std.bytes.Bytes,
+    pub entries: Vec<Entry>,
+}
+
+pub fn Listing.new() -> Listing { Listing { names: std.bytes.Bytes.new(), entries: [] } }
+
+pub fn Listing.len(l: Listing) -> u64 { l.entries.len() }
+
+/// The bytes of a name. A name on Linux need not be UTF-8.
+@inline
+pub fn Listing.raw(l: view Listing, i: u64) -> [u8] from { l } {
+    let e = l.entries[i]
+    l.names.view_range(e.name_at.to_u64(), e.name_at.to_u64() + e.name_len.to_u64())
+}
+
+/// The name as text; bytes that are not UTF-8 show as U+FFFD.
+pub fn Listing.name(l: Listing, i: u64) -> str { text_of(l.raw(i)) }
+
+/// The extension as written: what follows the last dot, for a file whose name holds something before it.
+pub fn Listing.ext(l: view Listing, i: u64) -> [u8] from { l } {
+    let raw = l.raw(i)
+    if l.entries[i].is_dir() { return raw[0..0] }
+    raw[ext_at(raw)..raw.len()]
+}
+
+/// Where the extension starts in a file's name; its length where it has none (".bashrc", "Makefile", "a.").
+pub fn ext_at(name: [u8]) -> u64 {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name[i] == '.' { return if i == 0 { name.len() } else { i + 1 } }
+    }
+    name.len()
+}
+
+pub fn Listing.push(mut l: Listing, name: [u8], move e: Entry) {
+    e.name_at = l.names.len().to_u32()
+    e.name_len = name.len().to_u16()
+    if name.len() > 0 && name[0] == '.' { e.flags |= IS_HIDDEN }
+    l.names.push_bytes(name)
+    l.entries.push(e)
+}
+
+/// A plain file of no size, for lists of names alone.
+pub fn Entry.named() -> Entry { Entry { name_at: 0, name_len: 0, flags: 0, size: 0, modified_ms: 0, created_ms: 0, mode: 0 } }
+
+pub fn text_of(raw: [u8]) -> str {
+    bytes_of(raw).into_str_lossy()
+}
+
+pub fn bytes_of(raw: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    b
+}

@@ -1,0 +1,127 @@
+/// Deflate64, which the Windows Explorer uses for large files in a zip. It is Deflate with a window of 64 KiB and longer runs.
+namespace opah
+
+const DEFLATE64_LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 3]
+const DEFLATE64_LEN_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 16]
+const DEFLATE_LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+@inline
+fn turned(v: u64, n: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..n { r |= ((v >> i) & 1) << (n - 1 - i) }
+    r
+}
+
+/// The format counts bits from the lowest one of each byte, but its codes from their highest. With the bits of every byte turned
+/// around, the codes read like those of the other formats, and only the plain numbers have to be turned back.
+@overflow(wrap)
+pub fn unpack_deflate64(packed: [u8], size: u64, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    let turn: [u8; 256] = [0; 256]
+    for i in 0..256 { turn[i] = turned(i, 8).to_u8() }
+    let flipped: Vec<u8> = Vec.with_capacity(packed.len)
+    for v in packed { flipped.push(turn[v.to_u64()]) }
+    let src: [u8] = flipped.view_of()
+    let b = HighBits.new(0)
+    let w = Window.new(65536, 0, size)
+    loop {
+        let last = b.read(src, 1)
+        let kind = turned(b.read(src, 2), 2)
+        if b.past(src) { fail ArchiveFault.NotRead }
+        if kind == 0 {
+            let at = (b.position() + 7) / 8
+            if at + 4 > packed.len { fail ArchiveFault.NotRead }
+            let n = packed[at].to_u64() | (packed[at + 1].to_u64() << 8)
+            if at + 4 + n > packed.len { fail ArchiveFault.NotRead }
+            let done: u64 = 0
+            while done < n {
+                if w.at >= w.end() {
+                    if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+                    w.make_room()
+                }
+                let part = std.num.min<u64>(n - done, 4096)
+                w.put(packed[at + 4 + done..at + 4 + done + part])
+                done += part
+            }
+            b = HighBits.new(at + 4 + n)
+        } else if kind == 3 {
+            fail ArchiveFault.NotRead
+        } else {
+            let lengths: [u8; 320] = [0; 320]
+            let main_count: u64 = 288
+            let dist_count: u64 = 32
+            if kind == 1 {
+                for i in 0..320 { lengths[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else if i < 288 { 8 } else { 5 } }
+            } else {
+                main_count = turned(b.read(src, 5), 5) + 257
+                dist_count = turned(b.read(src, 5), 5) + 1
+                let n = turned(b.read(src, 4), 4) + 4
+                let level: [u8; 19] = [0; 19]
+                for i in 0..n { level[DEFLATE_LENGTH_ORDER[i].to_u64()] = turned(b.read(src, 3), 3).to_u8() }
+                let Some(lh) = HighCodes.new(level) else { fail ArchiveFault.NotRead }
+                let i: u64 = 0
+                while i < main_count + dist_count {
+                    b.fill(src)
+                    let s = lh.next(mut b)
+                    if s > 18 || b.past(src) { fail ArchiveFault.NotRead }
+                    if s < 16 {
+                        lengths[i] = s.to_u8()
+                        i += 1
+                        continue
+                    }
+                    if s == 16 && i == 0 { fail ArchiveFault.NotRead }
+                    let v = if s == 16 { lengths[i - 1] } else { 0 }
+                    let more = if s == 16 { 3 + turned(b.read(src, 2), 2) } else if s == 17 { 3 + turned(b.read(src, 3), 3) } else { 11 + turned(b.read(src, 7), 7) }
+                    if i + more > main_count + dist_count { fail ArchiveFault.NotRead }
+                    for k in i..i + more { lengths[k] = v }
+                    i += more
+                }
+            }
+            let Some(main) = HighCodes.new(lengths[0..main_count]) else { fail ArchiveFault.NotRead }
+            let Some(dist) = HighCodes.new(lengths[main_count..main_count + dist_count]) else { fail ArchiveFault.NotRead }
+            loop {
+                if w.at >= w.end() {
+                    if b.past(src) { fail ArchiveFault.NotRead }
+                    if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+                    w.make_room()
+                }
+                b.fill(src)
+                let s = main.next(mut b)
+                if s < 256 {
+                    w.buf[w.at] = s.to_u8()
+                    w.at += 1
+                    continue
+                }
+                if s == 256 { break }
+                if s > 285 || b.past(src) { fail ArchiveFault.NotRead }
+                let bits = DEFLATE64_LEN_BITS[s - 257].to_u64()
+                let len = DEFLATE64_LEN_BASE[s - 257].to_u64() + turned(b.take(bits), bits)
+                b.fill(src)
+                let d = dist.next(mut b)
+                if d > 31 { fail ArchiveFault.NotRead }
+                let far = d + 1
+                if d >= 4 {
+                    let n = d / 2 - 1
+                    b.fill(src)
+                    far = ((2 + (d & 1)) << n) + 1 + turned(b.take(n), n)
+                }
+                if far > w.position() || far > 65536 { fail ArchiveFault.NotRead }
+                // (the longest runs do not fit in the room that is always left)
+                let done: u64 = 0
+                while done < len {
+                    if w.at >= w.end() {
+                        if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+                        w.make_room()
+                    }
+                    let part = std.num.min<u64>(len - done, 4096)
+                    let to: [u8] = w.buf.view_of_mut()
+                    copy_back(mut to, w.at, far, part)
+                    w.at += part
+                    done += part
+                }
+            }
+        }
+        if last == 1 { break }
+    }
+    if w.position() != size { fail ArchiveFault.NotRead }
+    if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+}

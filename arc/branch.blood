@@ -1,0 +1,189 @@
+/// The filters 7z puts before a compressor so that programs pack better: they turn the distances in calls and jumps into addresses.
+/// Here is the way back.
+namespace opah
+
+@derive(Copy, Eq)
+pub enum BranchKind { X86, Arm, Thumb, Arm64, Ppc, Sparc, Delta { step: u64 } }
+
+/// One filter in a stream. It keeps back the few bytes it cannot tell yet.
+pub struct BranchFilter {
+    kind: BranchKind
+    held: Vec<u8>
+    place: u32
+    mask: u32
+    last: Vec<u8>
+    turn: u64
+}
+
+fn BranchFilter.new(kind: BranchKind) -> BranchFilter { BranchFilter { kind, held: [], place: 0, mask: 0, last: Vec.filled(256, 0u8), turn: 0 } }
+
+/// Takes `data` and appends to `out` what is ready.
+fn BranchFilter.feed(mut f: BranchFilter, data: [u8], last: bool, mut out: Vec<u8>) {
+    f.held.push_bytes(data)
+    let n = f.held.len()
+    let done: u64 = if f.kind is .Delta { step } {
+        for i in 0..n {
+            let v = f.held[i].wrapping_add(f.last[f.turn])
+            f.held[i] = v
+            f.last[f.turn] = v
+            f.turn = if f.turn + 1 == step { 0 } else { f.turn + 1 }
+        }
+        n
+    } else if f.kind == .X86 {
+        let b: [u8] = f.held.view_of_mut()
+        x86_back(mut b, f.place, mut f.mask)
+    } else {
+        let b: [u8] = f.held.view_of_mut()
+        fixed_back(mut b, f.kind, f.place)
+    }
+    if last { done = n }
+    out.push_bytes(f.held.view_of()[0..done])
+    f.held.copy_within(0, done, n - done)
+    f.held.truncate(n - done)
+    f.place = f.place.wrapping_add(done.to_u32())
+}
+
+@inline fn all_or_none(b: u8) -> bool { b == 0 || b == 255 }
+
+const X86_ALLOWED: [bool; 8] = [true, true, true, false, true, false, false, false]
+const X86_BIT: [u32; 8] = [0, 1, 2, 2, 3, 3, 3, 3]
+
+@overflow(wrap)
+fn x86_back(mut b: [u8], place: u32, mut state: u32) -> u64 {
+    if b.len < 5 { return 0 }
+    let ip = place + 5
+    let mask = state & 7
+    let at: u64 = 0
+    let before = 0u64 - 1
+    let limit = b.len - 4
+    loop {
+        while at < limit && b[at] & 0xfe != 0xe8 { at += 1 }
+        if at >= limit { break }
+        let gap = at - before
+        before = at
+        if gap > 3 { mask = 0 } else {
+            mask = (mask << (gap - 1).to_u32()) & 7
+            if mask != 0 && (!X86_ALLOWED[mask.to_u64()] || all_or_none(b[at + 4 - X86_BIT[mask.to_u64()].to_u64()])) {
+                mask = ((mask << 1) & 7) | 1
+                at += 1
+                continue
+            }
+        }
+        if !all_or_none(b[at + 4]) {
+            mask = ((mask << 1) & 7) | 1
+            at += 1
+            continue
+        }
+        let v = std.bytes.load_u32_le(b, at + 1)
+        let to: u32 = 0
+        loop {
+            to = v - (ip + at.to_u32())
+            if mask == 0 { break }
+            let bits = X86_BIT[mask.to_u64()] * 8
+            if !all_or_none((to >> (24 - bits)).to_u8()) { break }
+            v = to ^ ((1u32 << (32 - bits)) - 1)
+        }
+        std.bytes.store_u32_le_slice(mut b, at + 1, (to & 0xffffff) | (if to & 0x1000000 != 0 { 0xff000000 } else { 0 }))
+        at += 5
+    }
+    let gap = at - before
+    state = if gap > 3 { 0 } else { (mask << (gap - 1).to_u32()) & 7 }
+    at
+}
+
+@overflow(wrap)
+fn fixed_back(mut b: [u8], kind: BranchKind, place: u32) -> u64 {
+    let step: u64 = if kind == .Thumb { 2 } else { 4 }
+    let at: u64 = 0
+    while at + 4 <= b.len {
+        let ip = place + at.to_u32()
+        match kind {
+            .Arm => if b[at + 3] == 0xeb {
+                let v = std.bytes.load_u32_le(b, at)
+                std.bytes.store_u32_le_slice(mut b, at, (v & 0xff000000) | ((v - ((ip + 8) >> 2)) & 0xffffff))
+            }
+            .Thumb => {
+                let a = std.bytes.load_u16_le(b, at).to_u32()
+                let c = std.bytes.load_u16_le(b, at + 2).to_u32()
+                if a & 0xf800 == 0xf000 && c & 0xf800 == 0xf800 {
+                    let v = (((a & 0x7ff) << 11) | (c & 0x7ff)) - ((ip + 4) >> 1)
+                    std.bytes.store_u16_le_slice(mut b, at, (0xf000 | ((v >> 11) & 0x7ff)).to_u16())
+                    std.bytes.store_u16_le_slice(mut b, at + 2, (0xf800 | (v & 0x7ff)).to_u16())
+                    at += 2
+                }
+            }
+            .Arm64 => {
+                let v = std.bytes.load_u32_le(b, at)
+                if v & 0xfc000000 == 0x94000000 {
+                    std.bytes.store_u32_le_slice(mut b, at, 0x94000000 | ((v - (ip >> 2)) & 0x3ffffff))
+                } else if v & 0x9f000000 == 0x90000000 {
+                    let page = ((v >> 3) & 0x1ffffc) | ((v >> 29) & 3)
+                    if (page + 0x20000) & 0x1c0000 == 0 {
+                        let to = page - (ip >> 12)
+                        std.bytes.store_u32_le_slice(mut b, at, (v & 0x9000001f) | ((to & 3) << 29) | ((to & 0x3fffc) << 3) | ((0u32 - (to & 0x20000)) & 0xe00000))
+                    }
+                }
+            }
+            .Ppc => {
+                let v = std.bytes.load_u32_be(b, at)
+                if v & 0xfc000003 == 0x48000001 { std.bytes.store_u32_be_slice(mut b, at, 0x48000001 | ((v - ip) & 0x3fffffc)) }
+            }
+            _ => {
+                let v = std.bytes.load_u32_be(b, at)
+                if v & 0xffc00000 == 0x40000000 || v & 0xffc00000 == 0x7fc00000 {
+                    let to = (v << 2) - ip
+                    let w = to >> 2
+                    std.bytes.store_u32_be_slice(mut b, at, ((0u32 - ((w >> 22) & 1)) << 22 & 0x3fffffff) | (w & 0x3fffff) | 0x40000000)
+                }
+            }
+        }
+        at += step
+    }
+    at
+}
+
+/// The filter with four streams: the program without its addresses, the addresses of calls, those of jumps, and which ones are real.
+@overflow(wrap)
+fn unpack_bcj2(main: [u8], calls: [u8], jumps: [u8], real: [u8], size: u64, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    let chances: Vec<u16> = Vec.filled(258, 1024u16)
+    let p: [u16] = chances.view_of_mut()
+    let r = LzmaRange.new(real, 0)?
+    let out: Vec<u8> = Vec.with_capacity(1048584)
+    let gone: u64 = 0
+    let from: u64 = 0
+    let call: u64 = 0
+    let jump: u64 = 0
+    let before: u8 = 0
+    while gone + out.len() < size {
+        if from >= main.len { fail ArchiveFault.NotRead }
+        let b = main[from]
+        from += 1
+        out.push(b)
+        if b & 0xfe == 0xe8 || before == 0x0f && b & 0xf0 == 0x80 {
+            if gone + out.len() == size { break }
+            if r.bit(real, mut p, if b == 0xe8 { before.to_u64() } else if b == 0xe9 { 256 } else { 257 }) != 0 {
+                let v: u32 = 0
+                if b == 0xe8 {
+                    if call + 4 > calls.len { fail ArchiveFault.NotRead }
+                    v = std.bytes.load_u32_be(calls, call)
+                    call += 4
+                } else {
+                    if jump + 4 > jumps.len { fail ArchiveFault.NotRead }
+                    v = std.bytes.load_u32_be(jumps, jump)
+                    jump += 4
+                }
+                v -= (gone + out.len() + 4).to_u32()
+                out.push_u32_le(v)
+                b = (v >> 24).to_u8()
+            }
+        }
+        before = b
+        if out.len() >= 1048576 {
+            gone += out.len()
+            if !sink(out.view_of()) { fail ArchiveFault.Stopped }
+            out.clear()
+        }
+    }
+    if out.len() > size - gone { out.truncate(size - gone) }
+    if !sink(out.view_of()) { fail ArchiveFault.Stopped }
+}

@@ -1,0 +1,63 @@
+/// Plays sound and film. The decoder is ffmpeg: it sends the sound to the speakers itself and hands us the pictures, both at the speed of the
+/// clock.
+namespace opah
+
+const FILM_RATE: u64 = 25
+
+/// Where ffmpeg sends sound on this system.
+fn sound_out() -> [str; 3] {
+    if std.os.target() is .MacOs { ["-f", "audiotoolbox", "-"] } else { ["-f", "pulse", "opah"] }
+}
+
+/// The last time in what ffmpeg says of its progress, in milliseconds.
+fn time_said(said: [u8]) -> Option<u64> {
+    let text = text_of(said)
+    let found: Option<u64> = .None
+    for line in text.split("\n") { if line.starts_with("out_time_us=") { found = .Some(whole_number(line[12..line.len()]) / 1000) } }
+    found
+}
+
+/// Plays from `from` milliseconds to the end or until `progress` is told to stop. Pictures of `w` x `h` go to `results`, for sound alone the
+/// time does. False when nothing could be played, as without a sound device.
+pub fn play_file(path: [u8], film: bool, sound: bool, w: u64, h: u64, from: u64, run: u64, results: std.sync.Channel<Done>, progress: Progress) -> bool needs { MediaNeeds } {
+    let c = std.sys.command("ffmpeg")
+    for a in ["-v", "error", "-nostdin", "-re", "-ss", "${from}ms", "-i"] { std.sys.arg(mut c, a) }
+    std.sys.arg(mut c, text_of(path))
+    if film { for a in ["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "-vf", "fps=$FILM_RATE,scale=$w:$h", "pipe:1"] { std.sys.arg(mut c, a) } } else { for a in ["-progress", "pipe:1", "-stats_period", "0.25"] { std.sys.arg(mut c, a) } }
+    if sound {
+        for a in ["-map", "0:a:0"] { std.sys.arg(mut c, a) }
+        for a in sound_out() { std.sys.arg(mut c, a) }
+    }
+    let o = std.sys.SpawnOptions.piped()
+    o.stderr = std.sys.Stream.Null
+    let child = try { std.sys.spawn_io(c, o)? } catch { std.sys.IoError { .. } => return false }
+    let whole = w * h * 4
+    let got = std.bytes.Bytes.new()
+    let frames: u64 = 0
+    while !progress.cancelled() {
+        // (a short wait, so that a stop is heard soon)
+        let before = got.len()
+        let n = try { child.read_stdout_within(mut got, 100000000)? } catch { e => {
+            if e.kind is .TimedOut { continue }
+            break
+        } }
+        if n == 0 && got.len() == before { break }
+        if !film {
+            if time_said(got) is .Some(ms) {
+                if ms > 0 { frames += 1 }
+                let _ = results.try_send(.PlayedTo { run, ms: from + ms })
+                got.truncate(0)
+            }
+            continue
+        }
+        while got.len() >= whole {
+            let d: Vec<u8> = Vec.with_capacity(whole)
+            d.push_bytes(got.view_of()[0..whole])
+            got.consume(whole)
+            frames += 1
+            let _ = results.try_send(.Frame { path: bytes_of(path), picture: Bitmap { w, h, rgba: d }, run, ms: from + frames * 1000 / FILM_RATE })
+        }
+    }
+    (move child).abort()
+    frames > 0 || progress.cancelled()
+}

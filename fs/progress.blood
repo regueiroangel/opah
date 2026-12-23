@@ -1,0 +1,59 @@
+/// How far a long operation is, for the one who waits for it. Workers write it, the window reads it.
+namespace opah
+
+pub struct Progress {
+    pub done_bytes: std.sync.Atomic<u64>
+    pub total_bytes: std.sync.Atomic<u64>
+    pub done_items: std.sync.Atomic<u64>
+    pub total_items: std.sync.Atomic<u64>
+    pub stop: std.sync.Atomic<bool>
+}
+
+pub fn Progress.new() -> Progress {
+    Progress { done_bytes: std.sync.Atomic.new(0u64), total_bytes: std.sync.Atomic.new(0u64), done_items: std.sync.Atomic.new(0u64), total_items: std.sync.Atomic.new(0u64), stop: std.sync.Atomic.new(false) }
+}
+
+pub fn Progress.add(p: Progress, items: u64, bytes: u64) {
+    let _ = p.done_items.fetch_add(items, .Relaxed)
+    let _ = p.done_bytes.fetch_add(bytes, .Relaxed)
+}
+
+pub fn Progress.expect(p: Progress, items: u64, bytes: u64) {
+    let _ = p.total_items.fetch_add(items, .Relaxed)
+    let _ = p.total_bytes.fetch_add(bytes, .Relaxed)
+}
+
+pub fn Progress.cancel(p: Progress) { p.stop.store(true, .Relaxed) }
+pub fn Progress.cancelled(p: Progress) -> bool { p.stop.load(.Relaxed) }
+
+/// What an operation did.
+pub struct Outcome {
+    /// Where each item came from and where it lies now: the record to undo it with.
+    pub done: Vec<Moved>
+    pub failures: Vec<Failure>
+    pub cancelled: bool
+}
+
+pub struct Moved { pub from: std.bytes.Bytes, pub to: std.bytes.Bytes }
+
+/// `why` says what a code cannot: the complaint of another program.
+pub struct Failure { pub path: std.bytes.Bytes, pub code: i32, pub why: str = "" }
+
+pub fn Outcome.new() -> Outcome { Outcome { done: [], failures: [], cancelled: false } }
+
+pub fn Outcome.fail(mut o: Outcome, path: [u8], code: i32) {
+    if code == 0 { return }
+    let p = bytes_of(path)
+    o.failures.push(Failure { path: p, code })
+}
+
+pub fn Failure.text(f: Failure) -> str { "${text_of(f.path)}: ${if f.why != "" { f.why } else { std.os.Errno.message(std.os.Errno { code: f.code }) }}" }
+
+/// Back to nothing, for the next operation.
+pub fn Progress.reset(p: Progress) {
+    p.done_bytes.store(0, .Relaxed)
+    p.total_bytes.store(0, .Relaxed)
+    p.done_items.store(0, .Relaxed)
+    p.total_items.store(0, .Relaxed)
+    p.stop.store(false, .Relaxed)
+}

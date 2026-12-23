@@ -1,0 +1,64 @@
+/// Searching names in a folder and everything below it.
+namespace opah
+
+pub struct SearchVisitor {
+    query: str
+    names: NameTest
+    include_hidden: bool
+    folded: std.bytes.Bytes
+    hits: Listing
+    entries: u64
+    unreadable_folders: u64
+}
+
+fn SearchVisitor.new(query: str, include_hidden: bool) -> SearchVisitor {
+    SearchVisitor { query: query.clone(), names: NameTest.search(query), include_hidden, folded: std.bytes.Bytes.new(), hits: Listing.new(), entries: 0, unreadable_folders: 0 }
+}
+
+impl Visitor for SearchVisitor {
+    fn fresh(v: Self) -> Self { SearchVisitor.new(v.query, v.include_hidden) }
+    // (only what is found is asked about; rustyfiles asks about every item it passes)
+    fn asks(_v: Self, _name: [u8], _kind: ItemKind) -> bool { false }
+    fn item(mut v: Self, folder: WalkJob, name: [u8], kind: ItemKind, _stx: Option<std.os.StatxBuf>) -> Step {
+        v.entries += 1
+        if name[0] == '.' && !v.include_hidden { return .Skip }
+        if v.names.finds(name, mut v.folded) {
+            let e = Entry.named()
+            if kind.is_dir() { e.flags = IS_DIR }
+            if name[0] == '.' { e.flags |= IS_HIDDEN }
+            v.hits.push(child_path(folder.path, name), e)
+            v.hits.names.push_byte(0)
+        }
+        if kind.is_dir() && walked(folder.path, name) { .Enter { mark: 0 } } else { .Skip }
+    }
+    fn end(mut _v: Self, _folder: WalkJob) {}
+    fn unreadable(mut v: Self) { v.unreadable_folders += 1 }
+}
+
+/// Pseudo file systems hold no files of the user, and some of their folders never end.
+fn walked(folder: [u8], name: [u8]) -> bool {
+    if folder.len() != 1 { return true }
+    let name = text_of(name)
+    name != "proc" && name != "sys" && name != "dev"
+}
+
+pub struct SearchResult { pub hits: Listing, pub entries: u64, pub unreadable: u64 }
+
+/// Every item below `root` that `query` finds, each with its whole path as its name, in no order. Links are items but are not
+/// followed; `/proc`, `/sys` and `/dev` are not entered.
+pub fn search_tree(root: [u8], query: str, include_hidden: bool) -> SearchResult needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    (std.os.DirFd.open_dir_bytes(root)?).close_quiet()
+    let all = SearchResult { hits: Listing.new(), entries: 0, unreadable: 0 }
+    for p in walk_tree(root, SearchVisitor.new(query, include_hidden)) {
+        all.entries += p.entries
+        all.unreadable += p.unreadable_folders
+        for i in 0..p.hits.len() {
+            all.hits.push(p.hits.raw(i), p.hits.entries[i])
+            all.hits.names.push_byte(0)
+        }
+    }
+    let cwd = std.os.AT_FDCWD
+    let names: view std.bytes.Bytes = all.hits.names
+    std.tasks.par_for_chunks_mut(mut all.hits.entries.view_of_mut(), STAT_CHUNK, { _i, mut part => stat_part(cwd, names, mut part) })
+    all
+}

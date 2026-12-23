@@ -1,0 +1,202 @@
+/// AES as the archives use it: chains of blocks (CBC) and, for zip, a counter. Tables do the work, so an eye on the processor's cache
+/// could learn about a key; the keys here open files on the user's own disk.
+namespace opah
+
+const AES_BOX: [u8; 256] = aes_box(false)
+const AES_BACK: [u8; 256] = aes_box(true)
+/// One column of the mixing step for each byte, for the way there and the way back.
+const AES_MIX: [u32; 256] = aes_mix(false)
+const AES_UNMIX: [u32; 256] = aes_mix(true)
+
+@overflow(wrap)
+fn aes_times(a: u32, b: u32) -> u32 {
+    let v: u32 = 0
+    let x = a
+    let y = b
+    while y != 0 {
+        if y & 1 != 0 { v = v ^ x }
+        x = (x << 1) ^ (if x & 0x80 != 0 { 0x11b } else { 0 })
+        y = y >> 1
+    }
+    v & 255
+}
+
+@overflow(wrap)
+fn aes_box(back: bool) -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    let p: u32 = 1
+    let q: u32 = 1
+    let i: u64 = 0
+    // (p runs through every number but 0, and q is always its inverse)
+    while i < 255 {
+        p = (p ^ (p << 1) ^ (if p & 0x80 != 0 { 0x11b } else { 0 })) & 255
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = (q ^ (q << 4)) & 255
+        if q & 0x80 != 0 { q = q ^ 9 }
+        let r = q | (q << 8)
+        let v = (q ^ (r >> 7) ^ (r >> 6) ^ (r >> 5) ^ (r >> 4) ^ 0x63) & 255
+        if back { t[v.to_u64()] = p.to_u8() } else { t[p.to_u64()] = v.to_u8() }
+        i += 1
+    }
+    if back { t[0x63] = 0 } else { t[0] = 0x63 }
+    t
+}
+
+@overflow(wrap)
+fn aes_mix(back: bool) -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    let box = aes_box(back)
+    for i in 0..256 {
+        let s = box[i].to_u32()
+        t[i] = if back {
+            aes_times(s, 14) << 24 | aes_times(s, 9) << 16 | aes_times(s, 13) << 8 | aes_times(s, 11)
+        } else {
+            aes_times(s, 2) << 24 | s << 16 | s << 8 | aes_times(s, 3)
+        }
+    }
+    t
+}
+
+pub struct AesKey { there: [u32; 60], back: [u32; 60], rounds: u64 }
+
+/// `key` has 16, 24 or 32 bytes.
+@overflow(wrap)
+pub fn AesKey.new(key: [u8]) -> AesKey requires key.len == 16 || key.len == 24 || key.len == 32 {
+    let n = key.len / 4
+    let k = AesKey { there: [0; 60], back: [0; 60], rounds: n + 6 }
+    let total = (k.rounds + 1) * 4
+    for i in 0..n { k.there[i] = std.bytes.load_u32_be(key, i * 4) }
+    let round: u32 = 1
+    for i in n..total {
+        let v = k.there[i - 1]
+        if i % n == 0 {
+            v = aes_word((v << 8) | (v >> 24)) ^ (round << 24)
+            round = aes_times(round, 2)
+        } else if n > 6 && i % n == 4 {
+            v = aes_word(v)
+        }
+        k.there[i] = k.there[i - n] ^ v
+    }
+    for i in 0..total {
+        let v = k.there[(k.rounds - i / 4) * 4 + i % 4]
+        k.back[i] = if i < 4 || i >= total - 4 { v } else {
+            AES_UNMIX[AES_BOX[(v >> 24).to_u64()].to_u64()] ^ turn(AES_UNMIX[AES_BOX[((v >> 16) & 255).to_u64()].to_u64()], 8) ^ turn(AES_UNMIX[AES_BOX[((v >> 8) & 255).to_u64()].to_u64()], 16) ^ turn(AES_UNMIX[AES_BOX[(v & 255).to_u64()].to_u64()], 24)
+        }
+    }
+    k
+}
+
+@inline @overflow(wrap) fn turn(v: u32, n: u32) -> u32 { (v >> n) | (v << (32 - n)) }
+
+@overflow(wrap)
+fn aes_word(v: u32) -> u32 {
+    AES_BOX[(v >> 24).to_u64()].to_u32() << 24 | AES_BOX[((v >> 16) & 255).to_u64()].to_u32() << 16 | AES_BOX[((v >> 8) & 255).to_u64()].to_u32() << 8 | AES_BOX[(v & 255).to_u64()].to_u32()
+}
+
+@inline
+@overflow(wrap)
+fn aes_column(t: [u32; 256], a: u32, b: u32, c: u32, d: u32) -> u32 {
+    t[(a >> 24).to_u64()] ^ turn(t[((b >> 16) & 255).to_u64()], 8) ^ turn(t[((c >> 8) & 255).to_u64()], 16) ^ turn(t[(d & 255).to_u64()], 24)
+}
+
+@inline
+@overflow(wrap)
+fn aes_last(t: [u8; 256], a: u32, b: u32, c: u32, d: u32) -> u32 {
+    t[(a >> 24).to_u64()].to_u32() << 24 | t[((b >> 16) & 255).to_u64()].to_u32() << 16 | t[((c >> 8) & 255).to_u64()].to_u32() << 8 | t[(d & 255).to_u64()].to_u32()
+}
+
+@overflow(wrap)
+fn AesKey.lock(k: AesKey, mut b: [u32; 4]) {
+    let s0 = b[0] ^ k.there[0]
+    let s1 = b[1] ^ k.there[1]
+    let s2 = b[2] ^ k.there[2]
+    let s3 = b[3] ^ k.there[3]
+    let i: u64 = 4
+    while i < k.rounds * 4 {
+        let t0 = aes_column(AES_MIX, s0, s1, s2, s3) ^ k.there[i]
+        let t1 = aes_column(AES_MIX, s1, s2, s3, s0) ^ k.there[i + 1]
+        let t2 = aes_column(AES_MIX, s2, s3, s0, s1) ^ k.there[i + 2]
+        s3 = aes_column(AES_MIX, s3, s0, s1, s2) ^ k.there[i + 3]
+        s0 = t0
+        s1 = t1
+        s2 = t2
+        i += 4
+    }
+    b[0] = aes_last(AES_BOX, s0, s1, s2, s3) ^ k.there[i]
+    b[1] = aes_last(AES_BOX, s1, s2, s3, s0) ^ k.there[i + 1]
+    b[2] = aes_last(AES_BOX, s2, s3, s0, s1) ^ k.there[i + 2]
+    b[3] = aes_last(AES_BOX, s3, s0, s1, s2) ^ k.there[i + 3]
+}
+
+@overflow(wrap)
+fn AesKey.unlock(k: AesKey, mut b: [u32; 4]) {
+    let s0 = b[0] ^ k.back[0]
+    let s1 = b[1] ^ k.back[1]
+    let s2 = b[2] ^ k.back[2]
+    let s3 = b[3] ^ k.back[3]
+    let i: u64 = 4
+    while i < k.rounds * 4 {
+        let t0 = aes_column(AES_UNMIX, s0, s3, s2, s1) ^ k.back[i]
+        let t1 = aes_column(AES_UNMIX, s1, s0, s3, s2) ^ k.back[i + 1]
+        let t2 = aes_column(AES_UNMIX, s2, s1, s0, s3) ^ k.back[i + 2]
+        s3 = aes_column(AES_UNMIX, s3, s2, s1, s0) ^ k.back[i + 3]
+        s0 = t0
+        s1 = t1
+        s2 = t2
+        i += 4
+    }
+    b[0] = aes_last(AES_BACK, s0, s3, s2, s1) ^ k.back[i]
+    b[1] = aes_last(AES_BACK, s1, s0, s3, s2) ^ k.back[i + 1]
+    b[2] = aes_last(AES_BACK, s2, s1, s0, s3) ^ k.back[i + 2]
+    b[3] = aes_last(AES_BACK, s3, s2, s1, s0) ^ k.back[i + 3]
+}
+
+fn four_words(b: [u8], at: u64) -> [u32; 4] {
+    [std.bytes.load_u32_be(b, at), std.bytes.load_u32_be(b, at + 4), std.bytes.load_u32_be(b, at + 8), std.bytes.load_u32_be(b, at + 12)]
+}
+
+/// Unlocks a chain of whole blocks; what is left over at the end is not touched.
+pub fn unlock_chain(key: AesKey, iv: [u8], mut data: [u8]) requires iv.len == 16 {
+    let last = four_words(iv, 0)
+    let at: u64 = 0
+    while at + 16 <= data.len {
+        let was = four_words(data, at)
+        let b = was
+        key.unlock(mut b)
+        for i in 0..4 { std.bytes.store_u32_be_slice(mut data, at + i * 4, b[i] ^ last[i]) }
+        last = was
+        at += 16
+    }
+}
+
+pub fn lock_chain(key: AesKey, iv: [u8], mut data: [u8]) requires iv.len == 16 {
+    let last = four_words(iv, 0)
+    let at: u64 = 0
+    while at + 16 <= data.len {
+        let b = four_words(data, at)
+        for i in 0..4 { b[i] = b[i] ^ last[i] }
+        key.lock(mut b)
+        for i in 0..4 { std.bytes.store_u32_be_slice(mut data, at + i * 4, b[i]) }
+        last = b
+        at += 16
+    }
+}
+
+/// Zip's counter: it starts at 1 and has its lowest byte first. Locking and unlocking are the same.
+@overflow(wrap)
+pub fn count_lock(key: AesKey, mut data: [u8]) {
+    let n: u64 = 0
+    let pad: [u8; 16] = [0; 16]
+    for i in 0..data.len {
+        if i % 16 == 0 {
+            n += 1
+            let c: [u8; 16] = [0; 16]
+            std.bytes.store_u64_le_slice(mut c, 0, n)
+            let b = four_words(c, 0)
+            key.lock(mut b)
+            for k in 0..4 { std.bytes.store_u32_be_slice(mut pad, k * 4, b[k]) }
+        }
+        data[i] = data[i] ^ pad[i % 16]
+    }
+}

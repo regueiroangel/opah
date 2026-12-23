@@ -1,0 +1,81 @@
+/// Two folders side by side: what only one of them has, and what is not the same in both.
+namespace opah
+
+@derive(Copy, Eq)
+pub enum Against { Same, OnlyHere, Newer, Older, Differs }
+
+pub fn Against.text(k: Against) -> str {
+    match k {
+        .Same => "Same"
+        .OnlyHere => "Only here"
+        .Newer => "Newer"
+        .Older => "Older"
+        .Differs => "Differs"
+    }
+}
+
+/// An item as the first folder sees it. For what only the second one has, `in_second` is true and `kind` is OnlyHere.
+pub struct Difference { path: std.bytes.Bytes, kind: Against, in_second: bool, is_folder: bool }
+
+/// Compares whole trees. By size and date, or with `contents` byte by byte where the sizes agree. What is equal is left out.
+pub fn compare_folders(first: [u8], second: [u8], contents: bool, progress: Progress) -> Vec<Difference> needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let out: Vec<Difference> = []
+    let todo: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
+    while todo.try_pop() is .Some(under) {
+        if progress.cancelled() { break }
+        let (a_path, b_path) = if under.is_empty() { (bytes_of(first), bytes_of(second)) } else { (child_path(first, under), child_path(second, under)) }
+        let a = read_folder(text_of(a_path))?
+        let b = read_folder(text_of(b_path))?
+        let kinds = compare_listings(a, a_path, b, b_path, contents)
+        for i in 0..a.len() {
+            let path = if under.is_empty() { bytes_of(a.raw(i)) } else { child_path(under, a.raw(i)) }
+            if kinds.0[i] != .Same { out.push(Difference { path, kind: kinds.0[i], in_second: false, is_folder: a.entries[i].is_dir() }) } else if a.entries[i].is_dir() { todo.push(path) }
+        }
+        for i in 0..b.len() {
+            if kinds.1[i] != .OnlyHere { continue }
+            let path = if under.is_empty() { bytes_of(b.raw(i)) } else { child_path(under, b.raw(i)) }
+            out.push(Difference { path, kind: .OnlyHere, in_second: true, is_folder: b.entries[i].is_dir() })
+        }
+        progress.add(a.len() + b.len(), 0)
+    }
+    out
+}
+
+/// What each item of two folders is to its namesake in the other. Folders that both have are the same here: only their insides can differ.
+pub fn compare_listings(a: Listing, a_path: [u8], b: Listing, b_path: [u8], contents: bool) -> (Vec<Against>, Vec<Against>) needs { std.os.Libc } {
+    let places: std.Map<str, u32> = std.Map.new()
+    for i in 0..b.len() { places.insert(key_of_name(b.raw(i)), i.to_u32()) }
+    let of_a: Vec<Against> = Vec.filled(a.len(), Against.OnlyHere)
+    let of_b: Vec<Against> = Vec.filled(b.len(), Against.OnlyHere)
+    for i in 0..a.len() {
+        let j = (places.get(key_of_name(a.raw(i))) ?? continue).to_u64()
+        let (x, y) = (a.entries[i], b.entries[j])
+        let kind: Against = if x.is_dir() || y.is_dir() { if x.is_dir() == y.is_dir() { .Same } else { .Differs } } else if x.size == y.size && !contents && near(x.modified_ms, y.modified_ms) { .Same } else if x.size == y.size && same_contents(child_path(a_path, a.raw(i)), child_path(b_path, b.raw(j)), contents, x, y) { .Same } else if near(x.modified_ms, y.modified_ms) { .Differs } else if x.modified_ms > y.modified_ms { .Newer } else { .Older }
+        of_a[i] = kind
+        of_b[j] = match kind { .Newer => .Older, .Older => .Newer, k => k }
+    }
+    (move of_a, move of_b)
+}
+
+/// (a name that is no UTF-8 must not meet another one that is shown alike)
+fn key_of_name(raw: [u8]) -> str {
+    let t = text_of(raw)
+    let b: [u8] = t
+    if b == raw { t } else { "\n${hex_of(raw)}" }
+}
+
+/// File systems keep dates more or less fine: FAT knows only every other second.
+fn near(a: i64, b: i64) -> bool { (if a > b { a - b } else { b - a }) <= 2000 }
+
+fn same_contents(a: [u8], b: [u8], contents: bool, x: Entry, y: Entry) -> bool needs { std.os.Libc } {
+    if x.is_link() || y.is_link() { return x.is_link() == y.is_link() }
+    if !contents { return false }
+    if x.size == 0 { return true }
+    try {
+        let ma = std.os.mmap_ro(text_of(a))?
+        defer shut(move ma)
+        let mb = std.os.mmap_ro(text_of(b))?
+        defer shut(move mb)
+        ma.view_of() == mb.view_of()
+    } catch { std.os.Errno { .. } => false }
+}

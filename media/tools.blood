@@ -1,0 +1,66 @@
+/// Programs of the system that this one asks for what it does not do itself: ffmpeg for film and sound, poppler for PDF, ImageMagick for
+/// rare pictures, LibreOffice for documents. Every one may be missing; then only what needs it is missing too.
+namespace opah
+
+/// What a program wrote, or None when it is missing, failed, wrote more than `most` bytes or took longer than `seconds`.
+pub fn run_tool(program: str, args: Vec<str>, most: u64, seconds: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c.stderr = std.sys.Stream.Null
+    c.timeout_ns = seconds * 1000000000
+    let out = try { std.sys.run_bytes(c, most)? } catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out || out.truncated || !(out.status == .Code { code: 0 }) { return .None }
+    .Some(move out.stdout)
+}
+
+/// Whether a program of that name is in the PATH.
+pub fn has_tool(program: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "command -v \"$$1\"")
+    std.sys.arg(mut c, "sh")
+    std.sys.arg(mut c, program)
+    c.stdout = std.sys.Stream.Null
+    c.stderr = std.sys.Stream.Null
+    try { std.sys.Process.run_status(c)?.status == .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs a program for what it does, not for what it says. "" when it went well, or the last line of its complaint.
+pub fn run_quietly(program: str, args: Vec<str>, seconds: u64) -> str needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c.stdout = std.sys.Stream.Null
+    c.timeout_ns = seconds * 1000000000
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { .. } => return "$program is not installed" }
+    if (out.status == .Code { code: 0 }) { return "" }
+    if out.timed_out { return "$program took too long" }
+    let last = "$program could not do it"
+    for line in out.stderr.lines() { if line.trim() != "" { last = line.trim().clone() } }
+    last
+}
+
+/// Lines of the form "key=value", as ffprobe and pdfinfo write them.
+pub struct Said { keys: Vec<str>, values: Vec<str> }
+
+pub fn Said.of(text: [u8], sign: str) -> Said {
+    let s = Said { keys: [], values: [] }
+    for line in text_of(text).lines() {
+        let at = line.find(sign) ?? continue
+        s.keys.push(line[0..at].trim().clone())
+        s.values.push(line[at + sign.len()..line.len()].trim().clone())
+    }
+    s
+}
+
+/// The value of the `nth` line with that key, or "".
+pub fn Said.nth(s: Said, key: str, nth: u64) -> str {
+    let k: u64 = 0
+    for i in 0..s.keys.len() {
+        if !std.text.eq_ignore_ascii_case(s.keys[i], key) { continue }
+        if k == nth { return s.values[i].clone() }
+        k += 1
+    }
+    ""
+}
+
+pub fn Said.first(s: Said, key: str) -> str { s.nth(key, 0) }

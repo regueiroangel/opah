@@ -1,0 +1,408 @@
+/// The window, drawn from the state: the frame, the sidebar, the bars and the status line. The files are drawn in `app/files.blood`.
+namespace opah
+
+bundle DrawNeeds = { std.sys.Clock, Words }
+
+pub fn draw_app(a: App, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    if a.desk { return draw_desk(a, mut v) }
+    let l = a.look()
+    let ground = v.style(ui.Style { bg: .Some(l.window), color: .Some(l.text) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        v.col("main", ui.Box.fill()) { mut v =>
+            draw_title(a, l, mut v)
+            draw_nav(a, l, mut v)
+            v.row("body", ui.Box.fill()) { mut v =>
+                if a.settings.side { draw_side(a, l, mut v) } else { v.spacer("side", .Fixed(8.0), .Fill) }
+                let card = v.style(ui.Style { bg: .Some(l.content), border_w: 1.0, border: .Some(l.border), radius: 8.0, clip_children: true, pad: ui.Insets.all(1.0) })
+                v.col("card", ui.Box { w: .Fill, h: .Fixed(a.height - TITLE_H - NAV_H - 8.0), style: card }) { mut v =>
+                    match a.tab().showing {
+                        .Home => draw_home(a, l, mut v)
+                        .Settings => draw_settings(a, l, mut v)
+                        _ => {
+                            draw_tools(a, l, mut v)
+                            v.row("mid", ui.Box.fill()) { mut v =>
+                                for p in 0..a.panes.len() {
+                                    if p > 0 { v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) }) }
+                                    draw_pane(a, l, p, mut v)
+                                }
+                                if a.shows_preview() { draw_preview(a, l, mut v) }
+                            }
+                            draw_status(a, l, mut v)
+                        }
+                    }
+                }
+                v.spacer("edge", .Fixed(8.0), .Fill)
+            }
+        }
+        if a.bare { draw_edges(mut v) }
+        draw_dragged(a, l, mut v)
+        if a.tasks { draw_tasks(a, l, mut v) }
+        draw_menu(a, l, mut v)
+        draw_dialog(a, l, mut v)
+    }
+    draw_keys(a, mut v)
+}
+
+fn letter(ch: u8) -> ui.KeyIn { ui.KeyIn.Char { ch: ch.to_u32() } }
+
+/// The shortcuts that work wherever the keys go. Those of the listing are in [[key_of]].
+fn draw_keys(a: App, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let ctrl = ui.Mods { cmd: true }
+    let alt = ui.Mods { opt: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    v.key(ui.KeyIn.Char { ch: NUDGE }, none, .Nudge)
+    // (what lies over the window has keys of its own)
+    if !(a.dialog is .None) || a.menu is .Some(_) { return }
+    v.key(.Escape, none, .Do { act: .Escape })
+    for (ch, act) in [(102u8, Act.Find), (108u8, .PathEdit), (116u8, .NewTab), (119u8, .CloseTab), (104u8, .Hidden), (112u8, .Palette), (98u8, .Side), (106u8, .Tasks), (107u8, .Compare), (49u8, .Details), (50u8, .Grid), (43u8, .Larger), (61u8, .Larger), (45u8, .Smaller), (44u8, .Settings)] { v.key(letter(ch), ctrl, .Do { act }) }
+    for (ch, act) in [(102u8, Act.Search), (110u8, .NewFolder), (112u8, .Palette)] { v.key(letter(ch), both, .Do { act }) }
+    v.key(.Tab, ctrl, .Do { act: .NextTab })
+    v.key(.Left, alt, .Do { act: .Back })
+    v.key(.Right, alt, .Do { act: .Ahead })
+    v.key(.Up, alt, .Do { act: .Up })
+    v.key(.Home, alt, .Do { act: .Home })
+    v.key(.F { n: 3 }, none, .Do { act: .Dual })
+    v.key(.F { n: 4 }, none, .Do { act: .Preview })
+    v.key(.F { n: 5 }, none, .Do { act: .Reload })
+}
+
+/// The row with the tabs, which is the window's title bar too.
+fn draw_title(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let p = a.active
+    let pane: view Pane = a.panes[p]
+    let controls: f32 = if a.bare { 132.0 } else { 8.0 }
+    v.row("title", ui.Box { h: .Fixed(TITLE_H), align: .Center, pad: insets(8.0, 0.0, 0.0, 0.0) }) { mut v =>
+        tool(mut v, l, "side", .PanelLeft, "Sidebar", false, true, .Do { act: .Side })
+        v.spacer("gap", .Fixed(6.0), .Fill)
+        let tab_w = std.num.min(208.0, (a.width - controls - 130.0) / pane.tabs.len().to_f32() - 2.0)
+        v.row("tabs", ui.Box { w: .Hug, h: .Fill, align: .End, gap: 2.0 }) { mut v =>
+            for i in 0..pane.tabs.len() {
+                let on = i == pane.at
+                // (the tab in front has a lit upper edge and runs into the bar below)
+                let ground = v.style(ui.Style {
+                    radii: .Some(ui.CornerRadii { tl: 9.0, tr: 9.0, br: 2.0, bl: 2.0 }), bg: .Some(if on { l.card } else { ui.Color.clear() }), hover_bg: .Some(if on { l.card } else { l.hover })
+                    border_w: if on { 1.0 } else { 0.0 }, border: .Some(l.border), gradient: if on { .Some(ui.Gradient { from: l.card, to: l.window, vertical: true }) } else { .None }
+                })
+                v.row_ix(i, ui.Box { w: .Fixed(tab_w), h: .Fixed(TITLE_H - 8.0), align: .Center, gap: 8.0, pad: insets(12.0, 0.0, 5.0, 0.0), style: ground }) { mut v =>
+                    line_icon(mut v, "sign", pane.tabs[i].icon(), 15.0, if on { l.accent } else { l.dim })
+                    if tab_w > 70.0 {
+                        let title = cut_to(mut v, pane.tabs[i].title(), 13.0, ui.FACE_REGULAR, tab_w - 72.0)
+                        v.text_box("title", title, .Fill, .Hug, words(mut v, 13.0, ui.FACE_REGULAR, if on { l.text } else { l.dim }))
+                    } else { v.spacer("title", .Fill, .Fill) }
+                    small_tool(mut v, l, "shut", .X, tr("Close tab"), 24.0, 12.0, .ShutTab { pane: p, at: i })
+                }
+                v.on_input { move e => match e.kind {
+                    .Down { button: .Left, .. } => .Send(.PickTab { pane: p, at: i })
+                    .Down { button: .Middle, .. } => .Send(.ShutTab { pane: p, at: i })
+                    _ => .Pass
+                } }
+            }
+        }
+        v.spacer("gap2", .Fixed(6.0), .Fill)
+        let round = v.style(ui.Style { radius: 14.0, bg: .Some(l.hover), hover_bg: .Some(l.press), pressed_bg: .Some(l.press), border_w: 1.0, border: .Some(l.border) })
+        v.stack("new", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+            v.button_box("hit", "", .Fill, .Fill, round, .Do { act: .NewTab })
+            v.describe(0, tr("New tab"))
+            v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", .Plus, 14.0, l.text) }
+        }
+        v.spacer("rest", .Fill, .Fill)
+        if a.bare { drag_here(mut v) }
+        if a.bare {
+            for (key, icon, tip, act) in [("low", Line.Minus, "Minimize", Act.Minimize), ("full", .Square, "Maximize", .Maximize), ("shut", .X, "Close", .Quit)] {
+                let shut = act == .Quit
+                let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if shut { ui.Color.from_rgb(0xC42B1C, 1.0) } else { l.hover }), pressed_bg: .Some(if shut { ui.Color.from_rgb(0xA02318, 1.0) } else { l.press }) })
+                v.stack(key, ui.Box { w: .Fixed(44.0), h: .Fill }) { mut v =>
+                    v.button_box("hit", "", .Fill, .Fill, style, .Do { act })
+                    v.describe(0, tr(tip))
+                    v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", icon, if icon == .Square { 12.0 } else { 15.0 }, l.text) }
+                }
+            }
+        }
+    }
+    if a.bare { drag_here(mut v) }
+}
+
+/// A small button that is an icon, for places inside other things.
+pub fn small_tool(mut v: ui.View<Msg>, l: Look, key: str, icon: Line, label: str, box: f32, size: f32, move msg: Msg) {
+    let style = press_style(mut v, l, false, 5.0)
+    v.stack(key, ui.Box { w: .Fixed(box), h: .Fixed(box) }) { mut v =>
+        v.button_box("hit", "", .Fill, .Fill, style, move msg)
+        v.describe(0, label)
+        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", icon, size, l.dim) }
+    }
+}
+
+/// The container just closed moves the window, where the desktop draws no title bar.
+@inline
+fn drag_here(mut v: ui.View<Msg>) {
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, clicks } => .Send(if clicks == 2 { .Do { act: .Maximize } } else { .Grab { edge: 0 } })
+        _ => .Pass
+    } }
+}
+
+/// Thin strips along the window's edges that resize it.
+fn draw_edges(mut v: ui.View<Msg>) {
+    v.col("edges", ui.Box.fill()) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(4.0) }) { mut v => { strip(mut v, "a", .Fixed(8.0), 5); strip(mut v, "b", .Fill, 1); strip(mut v, "c", .Fixed(8.0), 9) } }
+        v.row("mid", ui.Box.fill()) { mut v => { strip(mut v, "a", .Fixed(3.0), 4); v.spacer("b", .Fill, .Fill); strip(mut v, "c", .Fixed(3.0), 8) } }
+        v.row("low", ui.Box { h: .Fixed(4.0) }) { mut v => { strip(mut v, "a", .Fixed(8.0), 6); strip(mut v, "b", .Fill, 2); strip(mut v, "c", .Fixed(8.0), 10) } }
+    }
+}
+
+fn strip(mut v: ui.View<Msg>, key: str, w: ui.Sizing, edge: u8) {
+    v.col(key, ui.Box { w, h: .Fill }) { mut _v => () }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, .. } => .Send(.Grab { edge })
+        _ => .Pass
+    } }
+}
+
+/// Back, forward, up, and the path.
+fn draw_nav(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let t: view Tab = a.tab()
+    v.row("nav", ui.Box { h: .Fixed(NAV_H), align: .Center, gap: 2.0, pad: insets(8.0, 0.0, 8.0, 0.0) }) { mut v =>
+        let has_above = (t.showing == .Folder || t.showing == .Archive || t.showing == .Remote) && t.path.len() > root_len(t.path) || t.showing == .Found
+        tool(mut v, l, "back", .ArrowLeft, "Back", false, t.back.len() > 0, .Do { act: .Back })
+        tool(mut v, l, "ahead", .ArrowRight, "Forward", false, t.ahead.len() > 0, .Do { act: .Ahead })
+        tool(mut v, l, "up", .ArrowUp, "Up one level", false, has_above, .Do { act: .Up })
+        tool(mut v, l, "again", .RefreshCw, "Refresh", false, true, .Do { act: .Reload })
+        v.spacer("gap", .Fixed(4.0), .Fill)
+        if a.path_edit is .Some(text) {
+            let style = v.style(ui.Style { radius: 17.0, bg: .Some(l.content), border_w: 1.0, border: .Some(l.accent), color: .Some(l.text), caret_ink: .Some(l.accent), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(16.0, 5.0) })
+            v.field("path", tr("Enter a path"), text, ui.FieldSpec { h: .Fixed(34.0), style }, |move s| Msg.TypePath { text: s })
+            v.on_key(.Enter, ui.Mods {}, .Do { act: .PathEdit })
+        } else { draw_crumbs(a, l, mut v) }
+        v.spacer("gap2", .Fixed(4.0), .Fill)
+        tool(mut v, l, "tasks", .ListChecks, "Status Center", a.tasks, true, .Do { act: .Tasks })
+    }
+}
+
+/// The parts of the path, each a button. The first ones go when they do not fit.
+fn draw_crumbs(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let t: view Tab = a.tab()
+    let ground = v.style(ui.Style { radius: 17.0, bg: .Some(l.content), border_w: 1.0, border: .Some(l.border), hover_border: .Some(l.faint), clip_children: true })
+    let room = a.width - 420.0
+    v.row("crumbs", ui.Box { h: .Fixed(34.0), align: .Center, pad: insets(7.0, 0.0, 8.0, 0.0), style: ground }) { mut v =>
+        let part = v.style(ui.Style { radius: 5.0, hover_bg: .Some(l.hover), pressed_bg: .Some(l.press), bg: .Some(ui.Color.clear()), color: .Some(l.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(7.0, 2.0) })
+        let last_part = v.style(ui.Style { radius: 5.0, hover_bg: .Some(l.hover), pressed_bg: .Some(l.press), bg: .Some(ui.Color.clear()), color: .Some(l.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(7.0, 2.0) })
+        small_tool(mut v, l, "home", .House, tr("Home"), 26.0, 15.0, .Do { act: .Home })
+        line_icon(mut v, "sep", .ChevronRight, 13.0, l.faint)
+        if t.showing != .Folder && t.showing != .Found && t.showing != .Archive && t.showing != .Remote { v.text("word", "  ${t.title()}", words(mut v, 13.0, ui.FACE_SEMIBOLD, l.text)) } else {
+            let path = t.path.view_of()
+            let root = root_len(path)
+            if t.showing == .Found { v.text("found", "  ${tr("Search")}:", words(mut v, 13.0, ui.FACE_REGULAR, l.dim)) }
+            let ends: Vec<u64> = []
+            for i in root..path.len() { if path[i] == '/' { ends.push(i) } }
+            if path.len() > root { ends.push(path.len()) }
+            // from the last one back, as many as there is room for
+            let first = ends.len()
+            let used: f32 = 60.0 + root.to_f32() * 7.0
+            while first > 0 {
+                let from = if first == 1 { root } else { ends[first - 2] + 1 }
+                used += (ends[first - 1] - from).to_f32() * 7.2 + 28.0
+                if used > room && first < ends.len() { break }
+                first -= 1
+            }
+            if first == 0 {
+                let name = if root > 1 { text_of(path[(if is_remote(path) { 7u64 } else { 0 })..root - (if path[root - 1] == '/' { 1 } else { 0 })]) } else { tr("Computer") }
+                v.button_box("disk", name, .Hug, .Fixed(26.0), if ends.is_empty() { last_part } else { part }, .Crumb { pane: a.active, len: root })
+            } else { v.text("more", " …", words(mut v, 13.0, ui.FACE_REGULAR, l.dim)) }
+            for k in first..ends.len() {
+                let from = if k == 0 { root } else { ends[k - 1] + 1 }
+                line_icon(mut v, "sep$k", .ChevronRight, 13.0, l.faint)
+                let last = k + 1 == ends.len()
+                let name = cut_to(mut v, text_of(path[from..ends[k]]), 13.0, if last { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, std.num.max(room - 60.0, 80.0))
+                v.button_box("part$k", name, .Hug, .Fixed(26.0), if last { last_part } else { part }, .Crumb { pane: a.active, len: ends[k] })
+            }
+        }
+        // a click beside the parts is for typing a path
+        v.spacer("rest", .Fill, .Fill)
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } => .Send(.Do { act: .PathEdit })
+            _ => .Pass
+        } }
+        if t.showing == .Folder { small_tool(mut v, l, "shell", .SquareTerminal, tr("Open in terminal"), 28.0, 15.0, .Do { act: .Terminal }) }
+        small_tool(mut v, l, "deep", .Search, tr("Search in subfolders"), 28.0, 15.0, .Do { act: .Search })
+    }
+}
+
+fn draw_side(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let here: view Tab = a.tab()
+    let over = if a.drag is .Some(d) { if d.moving { a.place_under(d.x, d.y) } else { Option<u64>.None } } else { Option<u64>.None }
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, pad: insets(8.0, 0.0, 10.0, 0.0) }) { mut v =>
+        let y: f32 = TITLE_H + NAV_H
+        for r in a.side_rows() {
+            if r.y > y { v.spacer("gap${whole(r.y)}", .Fill, .Fixed(r.y - y)) }
+            y = r.y + r.h
+            if r.is_head {
+                let head = press_style(mut v, l, false, 6.0)
+                v.row(r.group.text(), ui.Box { h: .Fixed(r.h), align: .Center, gap: 5.0, pad: insets(8.0, 4.0, 6.0, 0.0), style: head }) { mut v =>
+                    v.text("word", tr(r.group.text()), words(mut v, 12.0, ui.FACE_MEDIUM, l.dim))
+                    if a.is_folded(r.group) { line_icon(mut v, "fold", .ChevronRight, 11.0, l.dim) }
+                }
+                let group = r.group
+                v.on_input { move e => match e.kind {
+                    .Down { button: .Left, .. } => .Send(.Fold { group })
+                    _ => .Pass
+                } }
+                continue
+            }
+            let i = r.place
+            let p: view Place = a.places[i]
+            let on = same_path(p.path, here.path) && (p.path.len() > 0 || here.showing == .Trash)
+            let row = v.style(ui.Style {
+                radius: 8.0, bg: .Some(if on || over == .Some(i) { l.pick_idle } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick_idle } else { l.hover }), pressed_bg: .Some(l.press)
+                border_w: if on || over == .Some(i) { 1.0 } else { 0.0 }, border: .Some(if over == .Some(i) { l.accent } else { l.border })
+            })
+            v.row_ix(i, ui.Box { h: .Fixed(r.h - 1.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: row }) { mut v =>
+                line_icon(mut v, "sign", p.line, 16.0, if p.tint != 0 { ui.Color.from_rgb(p.tint, 1.0) } else if p.group == .Drives || p.group == .Bin { l.dim } else { l.accent })
+                if p.used >= 0.0 {
+                    v.col("disk", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 4.0 }) { mut v =>
+                        v.text("label", cut_to(mut v, p.label, 13.0, ui.FACE_REGULAR, SIDE_W - 62.0), words(mut v, 13.0, ui.FACE_REGULAR, l.text))
+                        meter(mut v, l, "used", SIDE_W - 62.0, 2.0, p.used, if p.used > 0.9 { l.bad } else { l.accent })
+                    }
+                    v.describe(0, "${p.label}, ${size_said(p.free)} ${tr("free")}")
+                } else { v.text("label", cut_to(mut v, p.label, 13.0, ui.FACE_REGULAR, SIDE_W - 62.0), words(mut v, 13.0, ui.FACE_REGULAR, l.text)) }
+            }
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => .Send(.Place { at: i })
+                .Down { button: .Right, .. } => .Send(.PlaceMenu { at: i, x: e.x + e.rect.x, y: e.y + e.rect.y })
+                _ => .Pass
+            } }
+        }
+        v.spacer("rest", .Fill, .Fill)
+        thin_line(mut v, l, "line")
+        let on = here.showing == .Settings
+        let row = v.style(ui.Style { radius: 8.0, bg: .Some(if on { l.pick_idle } else { ui.Color.clear() }), hover_bg: .Some(l.hover), pressed_bg: .Some(l.press) })
+        v.spacer("above", .Fill, .Fixed(5.0))
+        v.row("settings", ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: row }) { mut v =>
+            line_icon(mut v, "sign", .Settings, 16.0, l.dim)
+            v.text("label", tr("Settings"), words(mut v, 13.0, ui.FACE_REGULAR, l.text))
+        }
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } => .Send(.Do { act: .Settings })
+            _ => .Pass
+        } }
+        v.spacer("below", .Fill, .Fixed(7.0))
+    }
+}
+
+/// The menu under a button of the bar stands here.
+const MENU_Y: f32 = 128.0
+
+/// The bar over the files.
+fn draw_tools(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let t: view Tab = a.tab()
+    let some = t.picks > 0
+    let left = a.side_w() + 9.0
+    let here = t.showing == .Folder
+    let narrow = a.width - a.side_w() < 700.0
+    let tight = a.width - a.side_w() < 640.0
+    let new_w = std.f32.max(92.0, v.measure_text(tr("New"), ui.Font.sized(13.0, ui.FACE_REGULAR)) + 56.0)
+    let shift = left + new_w - 92.0
+    v.row("tools", ui.Box { h: .Fixed(TOOLBAR_H - 1.0), align: .Center, gap: 1.0, pad: insets(8.0, 0.0, 8.0, 0.0) }) { mut v =>
+        if t.showing == .Trash {
+            word_tool(mut v, l, "restore", .RotateCcw, tr("Restore"), some, .Do { act: .Restore })
+            word_tool(mut v, l, "clear", .Trash, tr("Empty the trash…"), t.rows.len() > 0, .Do { act: .EmptyTrash })
+        } else {
+            drop_tool(mut v, l, "new", .CirclePlus, "New", tr("New"), new_w, .Menu { kind: .New, x: left, y: MENU_Y, place: 0 })
+            bar_line(mut v, l, "l1")
+            tool(mut v, l, "cut", .Scissors, "Cut", false, some && here, .Do { act: .Cut })
+            tool(mut v, l, "copy", .Copy, "Copy", false, some, .Do { act: .Copy })
+            tool(mut v, l, "paste", .ClipboardPaste, "Paste", false, a.clip.paths.len() > 0 && (here || t.showing == .Remote), .Do { act: .Paste })
+            if !narrow { tool(mut v, l, "rename", .TextCursorInput, "Rename", false, some && (here || t.showing == .Remote && t.picks == 1), .Do { act: .Rename }) }
+            if !narrow { drop_tool(mut v, l, "tag", .Tag, "Tag", "", 50.0, .Menu { kind: .Tag, x: shift + 210.0, y: MENU_Y, place: 0 }) }
+            if !tight { tool(mut v, l, "trash", .Trash, "Move to the trash", false, some && t.showing != .Archive, .Do { act: .Trash }) }
+            if !tight { drop_tool(mut v, l, "convert", .Wrench, "Convert to", "", 50.0, .Menu { kind: .Convert, x: shift + 300.0, y: MENU_Y, place: 0 }) }
+            drop_tool(mut v, l, "more", .Ellipsis, "More", "", 50.0, .Menu { kind: .More, x: shift + (if tight { 220.0 } else { 350.0 }), y: MENU_Y, place: 0 })
+            if t.showing == .Archive { word_tool(mut v, l, "out", .FolderOpen, tr("Extract"), true, .Do { act: .Extract }) }
+        }
+        v.spacer("rest", .Fill, .Fill)
+        let style = field_style(mut v, l, t.filter == "")
+        v.field("filter", tr("Filter"), t.filter, ui.FieldSpec { w: .Fixed(if tight { 90.0 } else if narrow { 110.0 } else { 170.0 }), h: .Fixed(30.0), style }, |move s| Msg.Filter { pane: a.active, text: s })
+        v.on_key(.Enter, ui.Mods {}, .Do { act: .First })
+        v.on_key(.Down, ui.Mods {}, .Do { act: .First })
+        v.spacer("gap", .Fixed(6.0), .Fill)
+        drop_tool(mut v, l, "sort", .ArrowUpDown, "Sort", "", 50.0, .Menu { kind: .Sort, x: a.width, y: MENU_Y, place: 0 })
+        drop_tool(mut v, l, "view", if t.grid { .LayoutGrid } else { .List }, "View", "", 50.0, .Menu { kind: .View, x: a.width, y: MENU_Y, place: 0 })
+        if !tight { tool(mut v, l, "dual", .Columns, "Dual pane", a.panes.len() == 2, true, .Do { act: .Dual }) }
+        bar_line(mut v, l, "l2")
+        tool(mut v, l, "look", .PanelRight, "Preview pane", a.settings.preview, true, .Do { act: .Preview })
+    }
+    thin_line(mut v, l, "under")
+}
+
+fn bar_line(mut v: ui.View<Msg>, l: Look, key: str) {
+    v.row(key, ui.Box { w: .Fixed(13.0), h: .Fixed(20.0), justify: .Center }) { mut v => v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) }) }
+}
+
+/// A button with an icon and a word.
+pub fn word_tool(mut v: ui.View<Msg>, l: Look, key: str, icon: Line, label: str, able: bool, move msg: Msg) {
+    let style = press_style(mut v, l, false, 6.0)
+    let w = v.measure_text(label, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 46.0
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(32.0) }) { mut v =>
+        if able {
+            v.button_box("hit", "", .Fill, .Fill, style, move msg)
+            v.describe(0, label)
+        }
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
+            line_icon(mut v, "sign", icon, 16.0, if able { l.text } else { l.faint.with_alpha(0.35) })
+            v.text("word", label, words(mut v, 13.0, ui.FACE_REGULAR, if able { l.text } else { l.faint }))
+        }
+    }
+}
+
+/// "rwxr-xr-x"
+pub fn mode_text(mode: u32) -> str {
+    let out = ""
+    let signs = "rwx"
+    for k in 0..9u64 { out.push(if mode & (256u32 >> k.to_u32()) != 0 { signs[k % 3..k % 3 + 1] } else { "-" }) }
+    out
+}
+
+fn draw_status(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let t: view Tab = a.tab()
+    thin_line(mut v, l, "over")
+    v.row("status", ui.Box { h: .Fixed(STATUS_H), align: .Center, gap: 12.0, pad: insets(12.0, 0.0, 8.0, 0.0) }) { mut v =>
+        let text = items_text(t.rows.len())
+        if t.filter != "" { text = "${t.rows.len()} / ${items_text(t.list.len())}" }
+        v.text("count", text, words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+        if t.picks > 0 {
+            let bytes: u64 = 0
+            for i in 0..t.picked.len() { if t.picked[i] { bytes += t.list.entries[i].size } }
+            let said = if t.picks == 1 { tr("1 item selected") } else { tr_with("{} items selected", "${t.picks}") }
+            v.text("picks", if bytes > 0 { "$said · ${size_said(bytes)}" } else { said }, words(mut v, 12.0, ui.FACE_REGULAR, l.text))
+        }
+        if a.comparing && a.panes.len() == 2 { v.text("compare", differences(t), words(mut v, 12.0, ui.FACE_REGULAR, l.accent)) }
+        if a.note != "" && a.dialog is .None { v.text_box("note", cut_to(mut v, a.note, 12.0, ui.FACE_REGULAR, std.num.max(a.width - 640.0, 120.0)), .Fill, .Hug, words(mut v, 12.0, ui.FACE_REGULAR, if a.note_bad { l.bad } else { l.text })) } else { v.spacer("space", .Fill, .Fill) }
+        if a.running > 0 {
+            let (part, count) = a.progress()
+            v.text("busy", "${a.busy}  $count", words(mut v, 12.0, ui.FACE_REGULAR, l.text))
+            meter(mut v, l, "track", 120.0, 4.0, part, l.accent)
+            small_tool(mut v, l, "stop", .X, tr("Cancel"), 22.0, 12.0, .Do { act: .Cancel })
+        } else if t.grid {
+            small_tool(mut v, l, "small", .ZoomOut, tr("Zoom out"), 24.0, 14.0, .Do { act: .Smaller })
+            meter(mut v, l, "size", 80.0, 3.0, (a.settings.tile - TILE_LEAST) / (TILE_MOST - TILE_LEAST), l.dim)
+            small_tool(mut v, l, "large", .ZoomIn, tr("Zoom in"), 24.0, 14.0, .Do { act: .Larger })
+        }
+    }
+}
+
+/// How far the running work is, from 0 to 1, and in words.
+pub fn App.progress(a: App) -> (f32, str) needs { Words } {
+    let (items, all_items, bytes, all_bytes) = a.at
+    let part = if all_bytes > 0 { bytes.to_f32() / all_bytes.to_f32() } else if all_items > 0 { items.to_f32() / all_items.to_f32() } else { 0.0 }
+    let count = if all_bytes > 0 { "${size_said(bytes)} / ${size_said(all_bytes)}" } else if all_items > 0 { "$items / $all_items" } else if items > 0 { "$items" } else { "" }
+    (part, count)
+}
+
+/// "3 only here, 1 newer"
+fn differences(t: Tab) -> str needs { Words } {
+    let n: [u64; 5] = [0u64; 5]
+    for m in t.marks { n[match m { .Same => 0u64, .OnlyHere => 1, .Newer => 2, .Older => 3, .Differs => 4 }] += 1 }
+    let out = ""
+    for (k, word) in [(1u64, "only here"), (2, "newer"), (3, "older"), (4, "different")] { if n[k] > 0 { out.push("${if out == "" { "" } else { ", " }}${n[k]} ${tr(word)}") } }
+    if out == "" { tr("No differences") } else { out }
+}

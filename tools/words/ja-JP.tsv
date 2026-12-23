@@ -1,0 +1,106 @@
+A folder cannot go into itself	フォルダーを自分自身の中には入れられません
+A name cannot end with a dot or a space	名前の末尾にピリオドや空白は使えません
+All commands…	すべてのコマンド…
+An item is no longer there	項目が見つからなくなりました
+Another item gets the same name	別の項目が同じ名前になります
+Aperture	絞り
+Ask before anything is deleted permanently	完全に削除する前に確認する
+Bit rate	ビットレート
+Blood	ブラッド
+Bluetooth	Bluetooth
+Close the desktop	デスクトップを閉じる
+Close the dock	ドックを閉じる
+Command or place	コマンドまたは場所
+Compare folders	フォルダーを比較
+Compare folders by content	内容でフォルダーを比較
+Compared	比較しました
+Comparing files	ファイルを比較中
+Connect to a server	サーバーに接続
+Connect to a server…	サーバーに接続…
+Control center	コントロールセンター
+Convert to	変換先
+Convert to…	変換…
+Converted	変換しました
+Converting	変換中
+Copied	コピーしました
+Copy the items to this computer first	先に項目をこのコンピューターにコピーしてください
+Creating	作成中
+Dates as time passed	日付を経過時間で表示
+Duplicate files	重複ファイル
+Empty the trash?	ごみ箱を空にしますか？
+Emptying the trash	ごみ箱を空にしています
+Encrypted	暗号化済み
+Ethernet	イーサネット
+Exposure	露出
+Extracted	展開しました
+Files whose name starts with a dot	名前がドットで始まるファイル
+Find duplicate files	重複ファイルを検索
+Focal length	焦点距離
+Folders with the same name are joined. What should happen to the files?	同じ名前のフォルダーは統合されます。ファイルはどうしますか？
+Genre	ジャンル
+In the grid; Ctrl and the wheel change it too	グリッド用。Ctrl とホイールでも変更できます
+It can be taken out now	取り外せます
+It is not there	そこにありません
+Items cannot be taken out of an archive	アーカイブから項目は取り除けません
+Items cannot go into an archive: pack them anew	アーカイブに項目は追加できません。作り直してください
+Maximize	最大化
+Minimize	最小化
+Moved	移動しました
+Moved to the trash	ごみ箱に移動しました
+New tabs show pictures in place of rows	新しいタブは行の代わりに画像を表示します
+No differences	違いはありません
+No item has this tag yet	このタグの付いた項目はまだありません
+No terminal is installed	ターミナルがインストールされていません
+Nothing to convert to: select pictures, films, songs or documents	変換できるものがありません。画像、動画、曲、文書を選んでください
+Open folders as a grid	フォルダーをグリッドで開く
+Page size	ページサイズ
+Password (empty: SSH key or guest)	パスワード（空欄：SSH 鍵またはゲスト）
+Password (optional, AES-256)	パスワード（任意、AES-256）
+Pictures, films, songs, documents and fonts show what is in them	画像、動画、曲、文書、フォントの中身を表示します
+Pinned folders, drives, servers and tags	ピン留めしたフォルダー、ドライブ、サーバー、タグ
+Regex	正規表現
+Renaming	名前を変更中
+Restored	復元しました
+Restoring	復元中
+Right-click an app to pin it	アプリを右クリックしてピン留め
+Search apps, files and the web	アプリ、ファイル、ウェブを検索
+Searching	検索中
+Select what differs	違うものを選択
+Space taken by the copies: {}	重複が占める容量：{}
+System follows the desktop, Black is for OLED screens	「システム」はデスクトップに従い、「黒」は有機EL画面向けです
+Taken	撮影日時
+Taken back	元に戻しました
+The archive is damaged or of an unknown kind	アーカイブが壊れているか、不明な種類です
+The archive is too large	アーカイブが大きすぎます
+The archive names a path outside its folder	アーカイブがフォルダー外のパスを指しています
+The archive needs a password	アーカイブにはパスワードが必要です
+The connection was lost	接続が切れました
+The file cannot be read	ファイルを読み込めません
+The folder has another item with this name	同じ名前の項目がフォルダーにあります
+The other machine wants a password or a key	相手のコンピューターがパスワードか鍵を求めています
+The other side answered something else	相手から想定外の応答がありました
+The other side refused	相手に拒否されました
+The other side speaks no SFTP	相手は SFTP に対応していません
+The pane on the right with the picture and the facts of the selected file	選択したファイルの画像と情報を表示する右側のペイン
+The sound could not be played	音声を再生できませんでした
+There is nothing to undo	元に戻す操作はありません
+These items are in the trash; Shift+Delete deletes them permanently	これらはごみ箱にあります。Shift+Delete で完全に削除します
+These items cannot go to the trash	これらの項目はごみ箱に入れられません
+This file cannot be shown	このファイルは表示できません
+This is no address	これはアドレスではありません
+This is no address of a server	これはサーバーのアドレスではありません
+Trash emptied	ごみ箱を空にしました
+Undoing the copy	コピーを元に戻しています
+Undoing the move	移動を元に戻しています
+Undoing the rename	名前の変更を元に戻しています
+Undoing the trash	ごみ箱から戻しています
+Used for selection, icons and buttons	選択、アイコン、ボタンに使われます
+User name	ユーザー名
+Words, *.pdf, ext:jpg,png or a pattern like img-?.png	単語、*.pdf、ext:jpg,png、または img-?.png のようなパターン
+based on rustyfiles by Özer Güzel	Özer Güzel の rustyfiles に基づく
+different	相違
+only here	こちらのみ
+{a} free of {b}	{b} 中 {a} 空き
+{} File	{} ファイル
+{} items already exist here	{} 個の項目がすでにあります
+“5 min ago” for a week, then the date	1 週間は「5 分前」、その後は日付

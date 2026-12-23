@@ -1,0 +1,70 @@
+/// Everything in a tree, as a list to work through.
+namespace opah
+
+pub struct TreeItem {
+    pub path: std.bytes.Bytes
+    pub mode: u32
+    pub size: u64
+    /// Read and modified, as `utimensat` takes them: seconds and nanoseconds of each.
+    pub times: [i64; 4]
+}
+
+pub fn TreeItem.is_dir(t: TreeItem) -> bool { t.mode & S_IFMT == 0x4000 }
+pub fn TreeItem.is_link(t: TreeItem) -> bool { t.mode & S_IFMT == 0xA000 }
+
+pub fn TreeItem.of(path: [u8], s: std.os.StatxBuf) -> TreeItem {
+    let p = bytes_of(path)
+    TreeItem { path: p, mode: s.mode.to_u32(), size: s.size, times: [s.atime_sec, s.atime_nsec.to_i64(), s.mtime_sec, s.mtime_nsec.to_i64()] }
+}
+
+pub struct Tree {
+    /// A folder comes before what lies in it.
+    pub folders: Vec<TreeItem>
+    /// Files and links; those of one folder side by side.
+    pub files: Vec<TreeItem>
+    pub bytes: u64
+    /// Folders that could not be read.
+    pub unreadable: u64
+}
+
+pub struct Gatherer { stat: bool, found: Tree }
+
+impl Visitor for Gatherer {
+    fn fresh(v: Self) -> Self { Gatherer { stat: v.stat, found: Tree.new() } }
+    fn asks(v: Self, _name: [u8], _kind: ItemKind) -> bool { v.stat }
+    fn item(mut v: Self, folder: WalkJob, name: [u8], kind: ItemKind, stx: Option<std.os.StatxBuf>) -> Step {
+        let item = TreeItem { path: child_path(folder.path, name), mode: kind.dtype.to_u32() << 12, size: 0, times: [0i64; 4] }
+        if stx is .Some(s) {
+            item.mode = s.mode.to_u32()
+            item.size = s.size
+            item.times = [s.atime_sec, s.atime_nsec.to_i64(), s.mtime_sec, s.mtime_nsec.to_i64()]
+        }
+        if kind.is_dir() {
+            v.found.folders.push(item)
+            return .Enter { mark: 0 }
+        }
+        v.found.bytes += item.size
+        v.found.files.push(item)
+        .Skip
+    }
+    fn end(mut _v: Self, _folder: WalkJob) {}
+    fn unreadable(mut v: Self) { v.found.unreadable += 1 }
+}
+
+pub fn Tree.new() -> Tree { Tree { folders: [], files: [], bytes: 0, unreadable: 0 } }
+
+/// All that lies below `root`, `root` itself left out. `stat`: with sizes, permissions and dates.
+pub fn gather_tree(root: [u8], stat: bool) -> Tree needs { std.os.Libc, std.tasks.Tasks } {
+    let t = Tree.new()
+    for part in walk_tree(root, Gatherer { stat, found: Tree.new() }) {
+        let Gatherer { found, .. } = move part
+        t.bytes += found.bytes
+        t.unreadable += found.unreadable
+        let Tree { folders, files, .. } = move found
+        for f in move folders { t.folders.push(move f) }
+        for f in move files { t.files.push(move f) }
+    }
+    // (a path sorts after every folder it lies in)
+    t.folders.sort_unstable_by({ a, b => std.bytes.cmp(a.path, b.path) })
+    t
+}

@@ -1,0 +1,74 @@
+/// Deleting for good.
+namespace opah
+
+/// Deletes files and whole trees. Links are deleted, never what they lead to.
+pub fn remove_all(paths: Vec<std.bytes.Bytes>, progress: Progress) -> Outcome needs { std.os.Libc, std.tasks.Tasks } {
+    let out = Outcome.new()
+    for p in paths {
+        if progress.cancelled() { break }
+        remove_one(p, progress, mut out)
+    }
+    out.cancelled = progress.cancelled()
+    out
+}
+
+/// More workers only wait for each other: every removal changes the same tree of the file system (measured on btrfs).
+const REMOVERS: u64 = 2
+const REMOVE_CHUNK: u64 = 512
+
+pub fn remove_one(path: std.bytes.Bytes, progress: Progress, mut out: Outcome) needs { std.os.Libc, std.tasks.Tasks } {
+    // (gone already is what was asked for)
+    let Some(s) = look_at(path) else { return }
+    if !is_folder(s) {
+        progress.expect(1, 0)
+        out.fail(path, unlink_code(path))
+        progress.add(1, 0)
+        return
+    }
+    let t = gather_tree(path, false)
+    progress.expect(t.files.len() + t.folders.len() + 1, 0)
+    let codes: Vec<i32> = Vec.filled(t.files.len(), 0)
+    let chunk = std.num.max(REMOVE_CHUNK, (codes.len() + REMOVERS - 1) / REMOVERS)
+    std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), chunk, { c, mut part => unlink_run(t.files.view_of()[c * chunk..c * chunk + part.len()], mut part, progress) })
+    for i in 0..codes.len() { out.fail(t.files[i].path, codes[i]) }
+    if progress.cancelled() { return }
+    let k = t.folders.len()
+    while k > 0 {
+        k -= 1
+        out.fail(t.folders[k].path, rmdir_code(t.folders[k].path))
+        progress.add(1, 0)
+    }
+    out.fail(path, rmdir_code(path))
+    progress.add(1, 0)
+}
+
+/// Files of one folder lie side by side in the list: that folder is opened once.
+fn unlink_run(files: [TreeItem], mut codes: [i32], progress: Progress) needs { std.os.Libc } {
+    let i: u64 = 0
+    while i < files.len() && !progress.cancelled() {
+        let folder = parent_of(files[i].path)
+        let end = i + 1
+        while end < files.len() && end - i < REMOVE_CHUNK && parent_of(files[end].path) == folder { end += 1 }
+        try {
+            let dir = std.os.DirFd.open_dir_bytes(folder)?
+            defer (move dir).close_quiet()
+            for k in i..end { codes[k] = try { dir.unlink_at_bytes(leaf_of(files[k].path), 0)?; 0 } catch { std.os.Errno { code } => if code == std.os.ENOENT { 0 } else { code } } }
+        } catch {
+            std.os.Errno { code } => for k in i..end { codes[k] = code }
+        }
+        progress.add(end - i, 0)
+        i = end
+    }
+}
+
+fn unlink_code(path: std.bytes.Bytes) -> i32 needs { std.os.Libc } {
+    let code = try { std.os.unlink_bytes(path)?; 0 } catch { std.os.Errno { code } => code }
+    if code == std.os.ENOENT { 0 } else { code }
+}
+
+fn rmdir_code(path: std.bytes.Bytes) -> i32 needs { std.os.Libc } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer let_go(move cwd)
+    let code = try { cwd.unlink_at_bytes(path, std.os.AT_REMOVEDIR)?; 0 } catch { std.os.Errno { code } => code }
+    if code == std.os.ENOENT { 0 } else { code }
+}

@@ -1,0 +1,563 @@
+/// Archives: what is in them, unpacking them, and making them. An archive is a stranger's: nothing it says may write outside the folder
+/// it is unpacked into.
+namespace opah
+
+@derive(Copy, Eq)
+pub enum ArchiveKind { Zip, Seven, Rar, Iso, Tar, TarGz, TarZst, TarXz, TarBz2, Gz, Zst, Xz, Bz2 }
+
+/// Told by the name. None for what is not an archive this program reads.
+pub fn archive_kind(name: [u8]) -> Option<ArchiveKind> {
+    let n = lower_text(text_of(name))
+    // (the first piece of an archive that was cut into volumes)
+    if n.ends_with(".001") { n = text_of(bytes_of(n).view_of()[0..n.len() - 4]) }
+    for e in [".zip", ".jar", ".apk", ".cbz", ".xpi", ".ipa", ".whl"] { if n.ends_with(e) { return .Some(.Zip) } }
+    if n.ends_with(".7z") || n.ends_with(".cb7") { return .Some(.Seven) }
+    if n.ends_with(".rar") || n.ends_with(".cbr") { return .Some(.Rar) }
+    if n.ends_with(".iso") || n.ends_with(".udf") { return .Some(.Iso) }
+    if n.ends_with(".tar") || n.ends_with(".cbt") { return .Some(.Tar) }
+    if n.ends_with(".tar.gz") || n.ends_with(".tgz") { return .Some(.TarGz) }
+    if n.ends_with(".tar.zst") || n.ends_with(".tzst") { return .Some(.TarZst) }
+    if n.ends_with(".tar.xz") || n.ends_with(".txz") { return .Some(.TarXz) }
+    if n.ends_with(".tar.bz2") || n.ends_with(".tbz2") || n.ends_with(".tbz") { return .Some(.TarBz2) }
+    if n.ends_with(".gz") { return .Some(.Gz) }
+    if n.ends_with(".zst") { return .Some(.Zst) }
+    if n.ends_with(".xz") { return .Some(.Xz) }
+    if n.ends_with(".bz2") { return .Some(.Bz2) }
+    .None
+}
+
+/// The most one archive may unpack to in memory.
+const MOST_UNPACKED: u64 = 4294967296
+/// The largest dictionary that is set aside for an archive that asks for it.
+const MOST_DICTIONARY: u64 = 1610612736
+
+pub enum ArchiveFault {
+    Unreadable { code: i32 }
+    /// Damaged, encrypted, or of a kind this program does not know.
+    NotRead
+    /// It names a path outside the folder.
+    Outside
+    TooLarge
+    /// It needs a password, and got none.
+    Locked
+    WrongPassword
+    /// The receiver of the unpacked bytes wanted no more. Whoever sees this one knows the reason.
+    Stopped
+}
+
+pub fn ArchiveFault.text(f: ArchiveFault) -> str {
+    match f {
+        .Unreadable { code } => std.os.Errno.message(std.os.Errno { code })
+        .NotRead => "The archive is damaged or of an unknown kind"
+        .Locked => "The archive needs a password"
+        .WrongPassword => "The password is wrong"
+        .Stopped => "Stopped"
+        .Outside => "The archive names a path outside its folder"
+        .TooLarge => "The archive is too large"
+    }
+}
+
+fn fault_of_code(e: std.os.Errno) -> ArchiveFault {
+    let std.os.Errno { code } = e
+    .Unreadable { code }
+}
+
+/// Which items are asked for: all, or some and what lies below them. `strip` is cut from the front of their paths.
+pub struct Wish { all: bool, some: std.Map<str, bool>, strip: str }
+
+pub fn Wish.everything() -> Wish { Wish { all: true, some: std.Map.new(), strip: "" } }
+
+/// `paths` all lie in the folder `inside` of the archive, "" for its top.
+pub fn Wish.these(paths: Vec<str>, inside: str) -> Wish {
+    let w = Wish { all: false, some: std.Map.new(), strip: if inside == "" { "" } else { "$inside/" } }
+    for p in paths { w.some.insert(p.clone(), true) }
+    w
+}
+
+fn Wish.has(w: Wish, path: str) -> bool {
+    if w.all { return true }
+    if w.some.contains(path) { return true }
+    let b: [u8] = path
+    for i in 0..b.len { if b[i] == '/' && w.some.contains(text_of(b[0..i])) { return true } }
+    false
+}
+
+fn Wish.cut(w: Wish, path: str) -> str { if w.strip != "" && path.starts_with(w.strip) { text_of(bytes_of(path).view_of()[w.strip.len()..path.len()]) } else { path.clone() } }
+
+/// Marks the wanted items and gives them the paths they will have.
+fn choose(mut items: Vec<ArchiveItem>, wish: Wish) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..items.len() {
+        let yes = wish.has(items[i].path)
+        if yes && wish.strip != "" {
+            items[i].path = wish.cut(items[i].path)
+            items[i].same_as = wish.cut(items[i].same_as)
+        }
+        out.push(yes)
+    }
+    out
+}
+
+/// The files an archive consists of: itself, or all its volumes when it is one of them.
+fn volumes_of(path: [u8]) -> Vec<std.bytes.Bytes> needs { std.os.Libc } {
+    let folder = parent_of(path)
+    let name = leaf_of(path)
+    let out: Vec<std.bytes.Bytes> = []
+    let digits_end = name.len
+    let old_style = false
+    let n = lower_text(text_of(name))
+    if n.ends_with(".rar") {
+        digits_end = name.len - 4
+        let from = digits_end
+        while from > 0 && is_digit(name[from - 1]) { from -= 1 }
+        if from == digits_end || from < 5 || text_of(bytes_of(n).view_of()[from - 5..from]) != ".part" { old_style = true }
+    } else if name.len < 5 || !(name[name.len - 4] == '.' && is_digit(name[name.len - 3]) && is_digit(name[name.len - 2]) && is_digit(name[name.len - 1])) {
+        return [bytes_of(path)]
+    }
+    if old_style {
+        // photos.rar, photos.r00, photos.r01
+        out.push(bytes_of(path))
+        for i in 0..900 {
+            let at = bytes_of(name[0..name.len - 3])
+            at.push_byte((if name[name.len - 3] == 'R' { 'R' } else { 'r' }) + (i / 100).to_u8())
+            at.push_byte('0' + (i / 10 % 10).to_u8())
+            at.push_byte('0' + (i % 10).to_u8())
+            let p = child_path(folder, at)
+            if look_at(p) is .None { break }
+            out.push(p)
+        }
+        return out
+    }
+    let from = digits_end
+    while from > 0 && is_digit(name[from - 1]) { from -= 1 }
+    let width = digits_end - from
+    for i in 1..10000 {
+        let number = "$i"
+        let at = bytes_of(name[0..from])
+        for _k in number.len()..width { at.push_byte('0') }
+        at.push_str(number)
+        at.push_bytes(name[digits_end..name.len])
+        let p = child_path(folder, at)
+        if look_at(p) is .None { break }
+        out.push(p)
+    }
+    if out.len() == 0 { out.push(bytes_of(path)) }
+    out
+}
+
+/// The bytes of an archive, straight from the disk when it is one file. The second result tells where each volume starts.
+fn open_archive(path: [u8]) -> (std.ReadMap, Vec<u64>) needs { std.os.Libc, std.sys.Fs } fails { ArchiveFault } {
+    let volumes = volumes_of(path)
+    if volumes.len() == 1 {
+        let map = try { std.os.mmap_ro(text_of(volumes[0]))? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+        return (map, [0])
+    }
+    let all: Vec<u8> = []
+    let starts: Vec<u64> = []
+    for v in volumes {
+        starts.push(all.len())
+        all.push_bytes(read_whole(v)?.view_of())
+        if all.len() > MOST_UNPACKED { fail ArchiveFault.TooLarge }
+    }
+    (std.ReadMap.from_vec(all), starts)
+}
+
+fn shut(move m: std.ReadMap) { let _ = try (move m).close() }
+
+enum OpenArchive { Zip { a: ZipArchive }, Seven { a: SevenArchive }, Rar { a: RarArchive }, Iso { a: IsoArchive } }
+
+fn read_archive(data: [u8], starts: [u64], kind: ArchiveKind, password: str) -> OpenArchive needs { std.sys.Clock } fails { ArchiveFault } {
+    match kind {
+        .Zip => .Zip { a: read_zip(data)? }
+        .Seven => .Seven { a: read_seven(data, password)? }
+        .Rar => {
+            let a = read_rar(data, starts, password)?
+            // (version 4 has the clock on the wall)
+            if !a.is_5 { for i in 0..a.items.len() { if a.items[i].time is .Some(t) { a.items[i].time = .Some(time_of_wall(t)) } } }
+            .Rar { a }
+        }
+        _ => .Iso { a: read_iso(data)? }
+    }
+}
+
+/// What is in an archive. Locked needs a password, and an archive with locked names tells so by failing.
+pub fn list_archive(path: [u8], password: str) -> Vec<ArchiveItem> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, FilesSys } fails { ArchiveFault } {
+    let Some(kind) = archive_kind(leaf_of(path)) else { fail ArchiveFault.NotRead }
+    if kind != .Zip && kind != .Seven && kind != .Rar && kind != .Iso {
+        let w = Stream.new(Unpacker.new(std.bytes.Bytes.new()), Wish.everything())
+        w.only_list = true
+        w.run(path, kind, Progress.new())?
+        return w.items.clone()
+    }
+    let (map, starts) = open_archive(path)?
+    defer shut(move map)
+    match read_archive(map.view_of(), starts.view_of(), kind, password)? {
+        .Zip { a } => a.items.clone()
+        .Seven { a } => a.items.clone()
+        .Rar { a } => a.items.clone()
+        .Iso { a } => a.items.clone()
+    }
+}
+
+/// Unpacks what is wished for into the folder `root`.
+pub fn unpack_archive(path: [u8], root: [u8], wish: Wish, password: str, progress: Progress) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, FilesSys } fails { ArchiveFault } {
+    let _ = run_unpacker(path, wish, password, Unpacker.new(bytes_of(root)), progress)?
+}
+
+fn run_unpacker(path: [u8], wish: Wish, password: str, move unpacker: Unpacker, progress: Progress) -> Unpacker needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, FilesSys } fails { ArchiveFault } {
+    let u = move unpacker
+    let Some(kind) = archive_kind(leaf_of(path)) else { fail ArchiveFault.NotRead }
+    if kind != .Zip && kind != .Seven && kind != .Rar && kind != .Iso {
+        let w = Stream.new(move u, wish)
+        w.run(path, kind, progress)?
+        make_links(w.u.links)?
+        let Stream { u: used, .. } = move w
+        return used
+    }
+    let (map, starts) = open_archive(path)?
+    defer shut(move map)
+    let data = map.view_of()
+    match read_archive(data, starts.view_of(), kind, password)? {
+        .Zip { a } => {
+            let wanted = choose(mut a.items, wish)
+            expect_items(a.items, wanted, progress)
+            unpack_zip(data, a, wanted, password, mut u, progress)?
+        }
+        .Seven { a } => {
+            let wanted = choose(mut a.items, wish)
+            expect_items(a.items, wanted, progress)
+            unpack_seven(data, a, wanted.view_of(), password, mut u, progress)?
+        }
+        .Rar { a } => {
+            let wanted = choose(mut a.items, wish)
+            expect_items(a.items, wanted, progress)
+            unpack_rar(data, a, wanted.view_of(), password, mut u, progress)?
+        }
+        .Iso { a } => {
+            let wanted = choose(mut a.items, wish)
+            expect_items(a.items, wanted, progress)
+            unpack_iso(data, a, wanted.view_of(), mut u, progress)?
+        }
+    }
+    make_links(u.links)?
+    u
+}
+
+fn expect_items(items: Vec<ArchiveItem>, wanted: Vec<bool>, progress: Progress) {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..items.len() {
+        if wanted[i] && !items[i].is_folder {
+            n += 1
+            bytes += items[i].size
+        }
+    }
+    progress.expect(n, bytes)
+}
+
+/// The first `most` bytes of one item, without writing anything.
+pub fn read_archived(path: [u8], item: str, most: u64, password: str) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, FilesSys } fails { ArchiveFault } {
+    let u = Unpacker.new(std.bytes.Bytes.new())
+    u.in_memory = true
+    u.most = most
+    let used = run_unpacker(path, Wish.these([item.clone()], ""), password, move u, Progress.new())?
+    used.pending.clone()
+}
+
+/// Unpacks `path` into a new folder in `folder` named after it, and returns that one; or, when there is one thing in the archive, just
+/// that. A failure leaves nothing behind.
+pub fn extract_archive(path: [u8], folder: [u8], password: str, progress: Progress) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, FilesSys } fails { ArchiveFault } {
+    if archive_kind(leaf_of(path)) is .None { fail ArchiveFault.NotRead }
+    let root = new_folder(folder, archive_stem(leaf_of(path)))?
+    try {
+        unpack_archive(path, root, Wish.everything(), password, progress)?
+    } catch {
+        e => {
+            let out = Outcome.new()
+            remove_one(root, Progress.new(), mut out)
+            fail e
+        }
+    }
+    if only_child(root) is .Some(name) {
+        let from = child_path(root, name)
+        let is_dir = if look_at(from) is .Some(s) { is_folder(s) } else { false }
+        // (when both have one name, the outer one makes way for the inner)
+        let hold = child_path(folder, ".opah-${std.text.fmt_hex_u64(std.perf.now_ns(), 0)}.part")
+        let moved = try {
+            rename_new(from, hold)?
+            std.os.rmdir_bytes(root)?
+            true
+        } catch { std.os.Errno { .. } => false }
+        if !moved { return root }
+        let n: u64 = 0
+        loop {
+            let to = child_path(folder, if n == 0 { bytes_of(name) } else { numbered_name(name, is_dir, n) })
+            let code = try { rename_new(hold, to)?; 0 } catch { std.os.Errno { code } => code }
+            if code == 0 { return to }
+            if code != std.os.EEXIST { fail ArchiveFault.Unreadable { code } }
+            n += 1
+        }
+    }
+    root
+}
+
+/// The name of the one thing in a folder, or None when there are more or none.
+fn only_child(folder: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let names = try { std.sys.Fs.list(text_of(folder))? } catch { std.sys.IoError { .. } => return .None }
+    if names.len() == 1 { .Some(bytes_of(names[0].name)) } else { .None }
+}
+
+/// "photos.tar.gz" is "photos", and so are "photos.part1.rar" and "photos.7z.001".
+fn archive_stem(name: [u8]) -> std.bytes.Bytes {
+    let n = lower_text(text_of(name))
+    if n.ends_with(".001") { return archive_stem(name[0..name.len - 4]) }
+    let end = ext_at(name)
+    if end == name.len() { return bytes_of(name) }
+    let stem = bytes_of(name[0..end - 1])
+    let s = lower_text(text_of(stem))
+    if s.ends_with(".tar") { return bytes_of(stem.view_of()[0..stem.len() - 4]) }
+    if n.ends_with(".rar") {
+        let k = s.len()
+        while k > 0 && is_digit(s.byte(k - 1)) { k -= 1 }
+        if k >= 5 && k < s.len() && text_of(bytes_of(s).view_of()[k - 5..k]) == ".part" { return bytes_of(stem.view_of()[0..k - 5]) }
+    }
+    stem
+}
+
+fn new_folder(folder: [u8], name: std.bytes.Bytes) -> std.bytes.Bytes needs { std.os.Libc } fails { ArchiveFault } {
+    let n: u64 = 0
+    loop {
+        let path = child_path(folder, if n == 0 { name.clone() } else { numbered_name(name, true, n) })
+        let code = try { std.os.mkdir_bytes(path, 0o755)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return path }
+        if code != std.os.EEXIST { fail ArchiveFault.Unreadable { code } }
+        n += 1
+    }
+}
+
+/// Whether a path of an archive stays in its folder.
+pub fn stays_inside(path: str) -> bool {
+    if path == "" || path.starts_with("/") { return false }
+    for i in 0..path.len() { if path.byte(i) == 0 || path.byte(i) == '\\' { return false } }
+    for part in path.split("/") { if part == ".." || std.os.target() is .Windows && trips_windows(part) { return false } }
+    true
+}
+
+/// Names that Windows reads as something else: "C:", "file:stream", and ".. " which it takes for "..".
+pub fn trips_windows(part: str) -> bool {
+    let only_dots = part.len() > 1
+    for i in 0..part.len() {
+        if part.byte(i) == ':' { return true }
+        if part.byte(i) != '.' && part.byte(i) != ' ' { only_dots = false }
+    }
+    only_dots
+}
+
+/// Whether a link at `path` that leads to `target` leads to something in the same folder.
+pub fn link_stays_inside(path: str, target: str) -> bool {
+    if target == "" || target.starts_with("/") { return false }
+    if std.os.target() is .Windows { for part in target.split("/") { if part != ".." && trips_windows(part) || part.contains("\\") { return false } } }
+    let depth: i64 = -1
+    for part in path.split("/") { if part != "" && part != "." { depth += 1 } }
+    for part in target.split("/") {
+        if part == ".." { depth -= 1 } else if part != "" && part != "." { depth += 1 }
+        if depth < 0 { return false }
+    }
+    true
+}
+
+struct LinkToMake { path: std.bytes.Bytes, target: str }
+
+/// Links come last, so that no file of the archive is written through one.
+fn make_links(links: Vec<LinkToMake>) needs { std.os.Libc, FilesSys } fails { ArchiveFault } {
+    for l in links {
+        try { make_link(bytes_of(l.target), l.path)? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+    }
+}
+
+/// Every member of a zip stands for itself, so they are unpacked side by side.
+fn unpack_zip(data: [u8], a: ZipArchive, wanted: Vec<bool>, password: str, mut u: Unpacker, progress: Progress) needs { std.os.Libc, std.tasks.Tasks } fails { ArchiveFault } {
+    let files: Vec<u64> = []
+    for i in 0..a.items.len() {
+        if !wanted[i] { continue }
+        let it: view ArchiveItem = a.items[i]
+        if !u.in_memory && !stays_inside(it.path) { fail ArchiveFault.Outside }
+        if it.is_folder {
+            if !u.start(it, progress) { fail u.fault_of(.Stopped) }
+            continue
+        }
+        if u.in_memory || it.is_link() || it.size > 67108864 {
+            if !u.start(it, progress) { fail u.fault_of(.Stopped) }
+            try { a.unpack(data, i, password, { x => u.write(x, progress) })? } catch { e => fail u.fault_of(e) }
+            if !u.finish(progress) { fail u.fault_of(.Stopped) }
+            continue
+        }
+        make_parents(parent_of(child_path(u.root, it.path)), mut u.made)?
+        files.push(i)
+    }
+    let root = u.root.clone()
+    let faults = std.tasks.par_map_dynamic(files.view_of(), 8, { i =>
+        let one = Unpacker.new(root.clone())
+        one.has_folders = true
+        let fault: Option<ArchiveFault> = .None
+        if !one.start(a.items[i], progress) { fault = .Some(one.fault_of(.Stopped)) } else {
+            try { a.unpack(data, i, password, { x => one.write(x, progress) })? } catch { e => fault = .Some(one.fault_of(e)) }
+            if fault is .None && !one.finish(progress) { fault = .Some(one.fault_of(.Stopped)) }
+        }
+        fault
+    })
+    for f in faults { if f is .Some(fault) { fail fault } }
+}
+
+fn read_whole(path: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { ArchiveFault } {
+    try { std.sys.Fs.read(text_of(path))? } catch { std.sys.IoError { .. } => fail ArchiveFault.Unreadable { code: std.os.EIO } }
+}
+
+fn write_new(path: [u8], data: [u8], mode: u32, time: Option<i64>) needs { std.os.Libc } fails { std.os.Errno } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer let_go(move cwd)
+    let fd = cwd.open_at_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode)?
+    defer close_file(move fd)
+    std.os.write_raw_all(fd.borrow().raw_fd(), data)?
+    set_file_time(fd.borrow().raw_fd(), time)
+}
+
+/// Dates an unpacked file. One that cannot be dated is still a good file.
+fn set_file_time(fd: i32, time: Option<i64>) needs { std.os.Libc } {
+    let .Some(sec) = time else { return }
+    let at = std.os.Timespec { sec, nsec: 0 }
+    let _ = try std.os.futimens(fd, std.os.FileTimes { access: at, modified: at })
+}
+
+/// Makes a folder and the ones above it, each once.
+fn make_parents(path: [u8], mut made: std.Map<str, bool>) needs { std.os.Libc } fails { ArchiveFault } {
+    let key = text_of(path)
+    if made.contains(key) { return }
+    try { std.os.mkdir_all(key)? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+    made.insert(key, true)
+}
+
+const TAR_CHUNK: u64 = 1048576
+
+/// Archives that are read from the front to the back: tar, plain or packed, and single packed files.
+struct Stream {
+    reader: tar.Reader
+    u: Unpacker
+    wish: Wish
+    only_list: bool
+    items: Vec<ArchiveItem>
+    /// Whether the bytes that come belong to a file that is wanted.
+    open: bool
+}
+
+fn Stream.new(move u: Unpacker, wish: Wish) -> Stream { Stream { reader: tar.Reader.with_options(tar.Options.extract()), u: move u, wish: wish.clone(), only_list: false, items: [], open: false } }
+
+fn Stream.run(mut w: Stream, path: [u8], kind: ArchiveKind, progress: Progress) needs { std.os.Libc, std.sys.Fs } fails { ArchiveFault } {
+    let is_tar = kind == .Tar || kind == .TarGz || kind == .TarXz || kind == .TarZst || kind == .TarBz2
+    if !is_tar {
+        let i = ArchiveItem.new(text_of(archive_stem(leaf_of(path))))
+        if look_at(path) is .Some(s) {
+            i.packed = s.size
+            i.time = .Some(s.mtime_sec)
+        }
+        w.items.push(i)
+        w.open = w.wish.has(w.items[0].path)
+        if !w.only_list && w.open && !w.u.start(w.items[0], progress) { fail w.u.fault_of(.Stopped) }
+    }
+    let fault: Option<ArchiveFault> = .None
+    if kind == .Tar || kind == .TarGz || kind == .Gz {
+        let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer let_go(move cwd)
+        let fd = try { cwd.open_at_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+        defer close_file(move fd)
+        if kind == .Tar {
+            let buf: Vec<u8> = Vec.filled(TAR_CHUNK, 0u8)
+            let at: u64 = 0
+            loop {
+                let n = try { fd.pread(mut buf.view_of_mut(), at)? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+                if n == 0 { break }
+                at += n
+                w.feed(buf.view_of()[0..n], is_tar, progress)?
+            }
+        } else {
+            let gz = std.compress.gzip.Reader.with_options(fd.borrow(), std.compress.gzip.Options { max_out: std.u64.MAX })
+            let buf: Vec<u8> = Vec.with_capacity(TAR_CHUNK)
+            loop {
+                buf.clear()
+                let more = try { gz.next(mut buf, TAR_CHUNK)? is .Some(_) } catch {
+                    std.os.Errno { code } => fail ArchiveFault.Unreadable { code }
+                    _ => fail ArchiveFault.NotRead
+                }
+                if !more { break }
+                w.feed(buf.view_of(), is_tar, progress)?
+            }
+        }
+    } else {
+        let (map, _starts) = open_archive(path)?
+        defer shut(move map)
+        let data = map.view_of()
+        if kind == .TarBz2 || kind == .Bz2 {
+            try {
+                let _ = unpack_bzip2(data, { x => try { w.feed(x, is_tar, progress)?; true } catch { e => { fault = .Some(e); false } } })?
+            } catch { e => fail if fault is .Some(f) { f } else { e } }
+        } else {
+            let plain = if kind == .TarXz || kind == .Xz {
+                try { xz.decompress_with(data, xz.Options { max_out: MOST_UNPACKED, max_dict: 1073741824 })? } catch { _e => fail ArchiveFault.NotRead }
+            } else {
+                try { std.compress.zstd.decompress(data, MOST_UNPACKED)? } catch { _e => fail ArchiveFault.NotRead }
+            }
+            w.feed(plain.view_of(), is_tar, progress)?
+        }
+    }
+    if is_tar {
+        w.reader.finish()
+        w.feed([], true, progress)?
+    } else if !w.only_list && w.open && !w.u.finish(progress) {
+        fail w.u.fault_of(.Stopped)
+    }
+}
+
+fn Stream.feed(mut w: Stream, chunk: [u8], is_tar: bool, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
+    if !is_tar {
+        w.items[0].size += chunk.len
+        if !w.only_list && w.open && !w.u.write(chunk, progress) { fail w.u.fault_of(.Stopped) }
+        return
+    }
+    if chunk.len() > 0 { w.reader.push(chunk) }
+    loop {
+        if progress.cancelled() { fail ArchiveFault.Unreadable { code: ECANCELED } }
+        let step = try { w.reader.next()? } catch { _e => fail ArchiveFault.NotRead }
+        match step {
+            .NeedMore | .End => return
+            .EntryEnd => {
+                if w.open && !w.u.finish(progress) { fail w.u.fault_of(.Stopped) }
+                w.open = false
+            }
+            .Data { at, len } => if w.open && !w.u.write(w.reader.buffer()[at..at + len], progress) { fail w.u.fault_of(.Stopped) }
+            .Entry { header } => {
+                let i = ArchiveItem.new(header.path.clone())
+                while i.path.ends_with("/") { i.path = text_of(bytes_of(i.path).view_of()[0..i.path.len() - 1]) }
+                if i.path == "." || i.path == "" { continue }
+                i.is_folder = header.kind == .Directory
+                i.time = .Some(header.mtime)
+                i.mode = header.mode & 0o777
+                match header.kind {
+                    .Symlink => i.link = header.link.clone()
+                    .Hardlink => i.same_as = header.link.clone()
+                    _ => i.size = header.size
+                }
+                i.packed = i.size
+                if w.only_list {
+                    w.items.push(i)
+                    continue
+                }
+                if !w.wish.has(i.path) { continue }
+                i.path = w.wish.cut(i.path)
+                i.same_as = w.wish.cut(i.same_as)
+                if !w.u.start(i, progress) { fail w.u.fault_of(.Stopped) }
+                w.open = !i.is_folder && i.same_as == ""
+            }
+        }
+    }
+}
+

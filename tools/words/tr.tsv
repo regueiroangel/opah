@@ -1,0 +1,106 @@
+A folder cannot go into itself	Bir klasör kendi içine giremez
+A name cannot end with a dot or a space	Ad nokta veya boşlukla bitemez
+All commands…	Tüm komutlar…
+An item is no longer there	Bir öğe artık orada değil
+Another item gets the same name	Başka bir öğe aynı adı alıyor
+Aperture	Diyafram
+Ask before anything is deleted permanently	Kalıcı silmeden önce sor
+Bit rate	Bit hızı
+Blood	Kan
+Bluetooth	Bluetooth
+Close the desktop	Masaüstünü kapat
+Close the dock	Dock'u kapat
+Command or place	Komut veya yer
+Compare folders	Klasörleri karşılaştır
+Compare folders by content	Klasörleri içeriğe göre karşılaştır
+Compared	Karşılaştırıldı
+Comparing files	Dosyalar karşılaştırılıyor
+Connect to a server	Sunucuya bağlan
+Connect to a server…	Sunucuya bağlan…
+Control center	Denetim merkezi
+Convert to	Dönüştür
+Convert to…	Dönüştür…
+Converted	Dönüştürüldü
+Converting	Dönüştürülüyor
+Copied	Kopyalandı
+Copy the items to this computer first	Önce öğeleri bu bilgisayara kopyalayın
+Creating	Oluşturuluyor
+Dates as time passed	Tarihleri geçen süre olarak göster
+Duplicate files	Yinelenen dosyalar
+Empty the trash?	Çöp kutusu boşaltılsın mı?
+Emptying the trash	Çöp kutusu boşaltılıyor
+Encrypted	Şifreli
+Ethernet	Ethernet
+Exposure	Pozlama
+Extracted	Çıkarıldı
+Files whose name starts with a dot	Adı noktayla başlayan dosyalar
+Find duplicate files	Yinelenen dosyaları bul
+Focal length	Odak uzaklığı
+Folders with the same name are joined. What should happen to the files?	Aynı adlı klasörler birleştirilir. Dosyalara ne yapılsın?
+Genre	Tür
+In the grid; Ctrl and the wheel change it too	Izgarada; Ctrl ve tekerlek de değiştirir
+It can be taken out now	Artık çıkarılabilir
+It is not there	Orada yok
+Items cannot be taken out of an archive	Arşivden öğe çıkarılamaz
+Items cannot go into an archive: pack them anew	Arşive öğe eklenemez: yeniden paketleyin
+Maximize	Ekranı kapla
+Minimize	Simge durumuna küçült
+Moved	Taşındı
+Moved to the trash	Çöp kutusuna taşındı
+New tabs show pictures in place of rows	Yeni sekmeler satır yerine resim gösterir
+No differences	Fark yok
+No item has this tag yet	Henüz bu etikete sahip öğe yok
+No terminal is installed	Kurulu terminal yok
+Nothing to convert to: select pictures, films, songs or documents	Dönüştürülecek bir şey yok: resim, film, şarkı veya belge seçin
+Open folders as a grid	Klasörleri ızgara olarak aç
+Page size	Sayfa
+Password (empty: SSH key or guest)	Parola (boş: SSH anahtarı veya konuk)
+Password (optional, AES-256)	Parola (isteğe bağlı, AES-256)
+Pictures, films, songs, documents and fonts show what is in them	Resimler, filmler, şarkılar, belgeler ve yazı tipleri içeriğini gösterir
+Pinned folders, drives, servers and tags	Sabitlenmiş klasörler, sürücüler, sunucular ve etiketler
+Regex	Regex
+Renaming	Yeniden adlandırılıyor
+Restored	Geri yüklendi
+Restoring	Geri yükleniyor
+Right-click an app to pin it	Sabitlemek için bir uygulamaya sağ tıklayın
+Search apps, files and the web	Uygulama, dosya ve web'de ara
+Searching	Aranıyor
+Select what differs	Farklı olanları seç
+Space taken by the copies: {}	Kopyaların kapladığı alan: {}
+System follows the desktop, Black is for OLED screens	Sistem masaüstünü izler; Siyah OLED ekranlar içindir
+Taken	Çekildi
+Taken back	Geri alındı
+The archive is damaged or of an unknown kind	Arşiv bozuk veya bilinmeyen türde
+The archive is too large	Arşiv çok büyük
+The archive names a path outside its folder	Arşiv, klasörünün dışında bir yol içeriyor
+The archive needs a password	Arşiv parola istiyor
+The connection was lost	Bağlantı koptu
+The file cannot be read	Dosya okunamıyor
+The folder has another item with this name	Klasörde bu adla başka bir öğe var
+The other machine wants a password or a key	Diğer makine parola veya anahtar istiyor
+The other side answered something else	Karşı taraf başka bir yanıt verdi
+The other side refused	Karşı taraf reddetti
+The other side speaks no SFTP	Karşı taraf SFTP bilmiyor
+The pane on the right with the picture and the facts of the selected file	Seçili dosyanın resmini ve bilgilerini gösteren sağ panel
+The sound could not be played	Ses çalınamadı
+There is nothing to undo	Geri alınacak bir şey yok
+These items are in the trash; Shift+Delete deletes them permanently	Bu öğeler çöp kutusunda; Shift+Delete kalıcı olarak siler
+These items cannot go to the trash	Bu öğeler çöp kutusuna taşınamaz
+This file cannot be shown	Bu dosya gösterilemiyor
+This is no address	Bu bir adres değil
+This is no address of a server	Bu bir sunucu adresi değil
+Trash emptied	Çöp kutusu boşaltıldı
+Undoing the copy	Kopyalama geri alınıyor
+Undoing the move	Taşıma geri alınıyor
+Undoing the rename	Yeniden adlandırma geri alınıyor
+Undoing the trash	Çöp kutusundan çıkarılıyor
+Used for selection, icons and buttons	Seçim, simgeler ve düğmeler için
+User name	Kullanıcı adı
+Words, *.pdf, ext:jpg,png or a pattern like img-?.png	Sözcükler, *.pdf, ext:jpg,png veya img-?.png gibi bir kalıp
+based on rustyfiles by Özer Güzel	Özer Güzel'in rustyfiles'ına dayanır
+different	farklı
+only here	yalnızca burada
+{a} free of {b}	{b} içinde {a} boş
+{} File	{} Dosyası
+{} items already exist here	{} öğe burada zaten var
+“5 min ago” for a week, then the date	Bir hafta “5 dk önce”, sonra tarih

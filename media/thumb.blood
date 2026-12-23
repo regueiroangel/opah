@@ -1,0 +1,115 @@
+/// Small pictures of files, kept where the desktop keeps them (the freedesktop.org thumbnail cache): what another program made is used,
+/// and what this one makes serves the others.
+namespace opah
+
+pub const THUMB_SIDE: u64 = 256
+
+/// "file:///home/me/a%20b.png", written the way GLib writes it: the name of a thumbnail is the sum of this text.
+pub fn file_uri(path: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    let signs: [u8] = "0123456789ABCDEF"
+    for b in path {
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || has_byte("-._~!$$&'()*+,;=:@/", b)
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(signs[(b >> 4).to_u64()])
+            out.push_byte(signs[(b & 15).to_u64()])
+        }
+    }
+    text_of(out)
+}
+
+/// Whether files of this kind have a picture of their own.
+pub fn has_thumb(ext: str) -> bool {
+    match media_kind(ext) { .Text | .Other => false, _ => true }
+}
+
+/// The thumbnail of a file, from `cache` (the user's thumbnail folder) or made now and put there.
+pub fn thumb_of(path: [u8], cache: str) -> Option<Bitmap> needs { MediaNeeds } {
+    let s = look_at_target(path) ?? return .None
+    if !is_regular(s) { return .None }
+    let uri = file_uri(path)
+    let name = hex_of(std.crypto.md5(uri))
+    let time = "${s.mtime_sec}"
+    // (thumbnails of thumbnails are not kept)
+    let keeps = cache != "" && !lies_in(path, bytes_of(cache))
+    if keeps {
+        for size in ["large", "x-large"] {
+            if kept_thumb("$cache/$size/$name.png", time) is .Some(b) { return .Some(b) }
+        }
+        // (it failed before, and the file is the same)
+        if (try std.sys.Fs.read("$cache/fail/opah/$name.png")) is .Ok(d) { if png_text(d.view_of(), "Thumb::MTime") == time { return .None } }
+    }
+    let made = picture_in(path, THUMB_SIDE, 1)
+    if keeps {
+        let b = if made is .Some(b) { b.clone() } else { Bitmap { w: 1, h: 1, rgba: [0, 0, 0, 0] } }
+        let folder = if made is .Some(_) { "$cache/large" } else { "$cache/fail/opah" }
+        let _ = try std.os.mkdir_all(folder)
+        if (try image.png_encode(image.Image { w: b.w.to_u32(), h: b.h.to_u32(), pixels: b.rgba.clone() })) is .Ok(png) {
+            let _ = try std.sys.Fs.write("$folder/$name.png", with_texts(png.view_of(), [("Thumb::URI", uri), ("Thumb::MTime", time), ("Software", "opah")]).into_vec())
+        }
+    }
+    made
+}
+
+fn kept_thumb(path: str, time: str) -> Option<Bitmap> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if png_text(data.view_of(), "Thumb::MTime") != time { return .None }
+    decoded(data.view_of(), THUMB_SIDE)
+}
+
+/// The value of a text a PNG carries, or "".
+fn png_text(d: [u8], key: str) -> str {
+    let at: u64 = 8
+    while at + 12 <= d.len {
+        let n = exif_u32(d, at, true)
+        if at + 12 + n > d.len { return "" }
+        let kind = d[at + 4..at + 8]
+        let body = d[at + 8..at + 8 + n]
+        if starts_with(kind, "tEXt") && n > key.len() && starts_with(body, key) && body[key.len()] == 0 { return text_of(body[key.len() + 1..n]) }
+        if starts_with(kind, "IEND") { return "" }
+        at += 12 + n
+    }
+    ""
+}
+
+/// The same PNG with texts after its head.
+fn with_texts(png: [u8], texts: [(str, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(png.len + 512)
+    if png.len < 33 { out.push_bytes(png); return out }
+    out.push_bytes(png[0..33])
+    for (key, value) in texts {
+        let body = std.bytes.Bytes.new()
+        body.push_str("tEXt")
+        body.push_str(key)
+        body.push_byte(0)
+        body.push_str(value)
+        push_big(mut out, (body.len() - 4).to_u32())
+        out.push_bytes(body)
+        push_big(mut out, std.hash.crc32_from(0, body))
+    }
+    out.push_bytes(png[33..png.len])
+    out
+}
+
+fn push_big(mut out: std.bytes.Bytes, v: u32) { for k in [24u32, 16, 8, 0] { out.push_byte((v >> k).to_u8()) } }
+
+/// What a path leads to, links followed.
+pub fn look_at_target(path: [u8]) -> Option<std.os.StatxBuf> needs { std.os.Libc, FilesSys } {
+    let s = look_at(path) ?? return .None
+    if s.mode.to_u32() & S_IFMT != 0xA000 { return .Some(s) }
+    let at = bytes_of(path)
+    for _hop in 0..16 {
+        let to = try { read_link(at)? } catch { std.os.Errno { .. } => return .None }
+        at = if to.len() > 0 && to.view_of()[0] == '/' { to } else { child_path(parent_of(at), text_of(to)) }
+        let s = look_at(at) ?? return .None
+        if s.mode.to_u32() & S_IFMT != 0xA000 { return .Some(s) }
+    }
+    .None
+}
+
+fn has_byte(all: [u8], b: u8) -> bool {
+    for x in all { if x == b { return true } }
+    false
+}

@@ -1,0 +1,473 @@
+/// The command line: every operation of the window, for scripts and for measuring.
+namespace opah
+
+bundle CommandNeeds = { std.sys.Env, Given, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Random, std.sys.Process, std.tasks.Tasks, LocaleSys, FilesSys }
+
+const HELP: str = """
+opah [FOLDER]                 the window; also home:, settings:, trash:, tag:0 to tag:6 and sftp://user@host/path
+opah desktop                  the icons of the desktop
+opah dock                     the dock
+opah --version
+
+opah COMMAND ...
+  ls FOLDER [ORDER]                  read and sort a folder (name, size, modified, type, name-desc)
+  search FOLDER TEXT                 find names below a folder
+  du FOLDER                          size, size on the disk, files and items in a folder
+  dups FOLDER                        files with equal contents
+  copy|move ITEM... FOLDER           a taken name gets a number, or --replace, or --skip
+  delete ITEM...                     for good
+  trash ITEM...                      also trash-all FOLDER, trash-list, restore NAME..., trash-empty yes
+  rename PATTERN ITEM...             {name} {ext} {n} {n:03} {date} {created} {today}
+  pack NEW.zip|NEW.7z ITEM...
+  extract ARCHIVE [FOLDER]           zip, 7z, rar, iso, tar (gz, zst, xz, bz2)
+  list ARCHIVE
+  show ARCHIVE ITEM                  writes one item to standard output
+  look FILE [PAGE]                   what the preview knows; --dump adds the first lines
+  thumb FILE NEW.png [SIDE]          the picture of a file: photo, film, sound, PDF, document, comic, font
+  hash FILE [SUM]                    MD5, SHA-1, SHA-256, SHA-512, CRC-32; with SUM, which one it is
+  convert KIND FILE...               makes FILE.KIND beside each file
+  kinds FILE...                      what the files can be converted to
+  compare FOLDER FOLDER [--contents] what only one has, and what differs
+  tag COLOUR ITEM...                 gives or takes red, orange, yellow, green, blue, purple, gray; tagged COLOUR lists
+  net ls ADDRESS                     sftp://user@host/path; the password of ssh is read from OPAH_PASSWORD
+  net get ADDRESS... FOLDER          also net put ITEM... ADDRESS, net rm ADDRESS..., net mkdir ADDRESS, net mv ADDRESS NAME
+  net mount ADDRESS                  smb, ftp, dav, nfs, mtp through the desktop; prints the folder
+The password of an archive is read from the variable OPAH_PASSWORD, where no list of processes shows it.
+Times go to standard error. --dump prints what ls, search and dups found.
+"""
+
+pub fn run_command(args: Vec<str>) -> u8 needs { CommandNeeds } {
+    if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        let out = std.io.StdoutWriter.new()
+        return try { out.write_str(HELP)?; (move out).finish()?; 0 } catch { _e => 1 }
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        let _ = try std.sys.Stdio.write_out("opah $VERSION\n")
+        return 0
+    }
+    let words: Vec<str> = []
+    let dump = false
+    for a in args { if a == "--dump" { dump = true } else { words.push(a.clone()) } }
+    try {
+        provide { Collation.User(names_turkish()) } { dispatch(words, dump)? }
+        0
+    } catch {
+        std.os.Errno { code } => {
+            complain(std.os.Errno.message(std.os.Errno { code }))
+            1
+        }
+        std.sys.IoError { .. } => 1
+        Usage { text } => {
+            complain(text)
+            2
+        }
+    }
+}
+
+struct Usage { text: str }
+
+fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("opah: $text") }
+
+fn dispatch(a: Vec<str>, dump: bool) needs { CommandNeeds, Collation } fails { std.os.Errno, std.sys.IoError, Usage } {
+    if a.is_empty() { fail Usage { text: "no command; see opah --help" } }
+    if a.len() < 2 && a[0] != "trash-list" && a[0] != "trash-empty" { fail Usage { text: "${a[0]} is no folder, or a command that needs more; see opah --help" } }
+    let out = std.io.StdoutWriter.new()
+    match a[0] {
+        "ls" => {
+            let t = std.perf.now_ns()
+            let l = read_folder(a[1])?
+            let read = std.perf.now_ns()
+            let idx: Vec<u32> = Vec.from_fn(l.len(), { i => i.to_u32() })
+            l.sort(spec_named(if a.len() > 2 { a[2] } else { "name" }), mut idx)
+            let done = std.perf.now_ns()
+            timed("read", read - t)
+            timed("sort", done - read)
+            timed("ms", done - t)
+            if dump {
+                for i in idx {
+                    let k = i.to_u64()
+                    let e = l.entries[k]
+                    out.write_bytes(l.raw(k))?
+                    out.write_str("\t")?
+                    let ext = std.bytes.Bytes.new()
+                    push_lower(l.ext(k), mut ext)
+                    out.write_bytes(ext)?
+                    out.write_str("\t${flag(e.is_dir())}\t${e.size}\t${e.modified_ms}\t${flag(e.is_hidden())}\n")?
+                }
+            }
+        }
+        "sortfile" => {
+            let l = names_in(a[1])?
+            let t = std.perf.now_ns()
+            let idx: Vec<u32> = Vec.from_fn(l.len(), { i => i.to_u32() })
+            l.sort(SortSpec.default(), mut idx)
+            timed("ms", std.perf.now_ns() - t)
+            if dump {
+                for i in idx {
+                    out.write_bytes(l.raw(i.to_u64()))?
+                    out.write_byte('\n')?
+                }
+            }
+        }
+        "filterfile" => {
+            if a.len() < 3 { fail Usage { text: "filterfile FILE TEXT" } }
+            let l = names_in(a[1])?
+            let t = std.perf.now_ns()
+            let folded = l.folded()
+            let f = std.perf.now_ns()
+            let kept = NameTest.filter(a[2]).pick(l, folded)
+            let done = std.perf.now_ns()
+            timed("fold", f - t)
+            timed("next", done - f)
+            timed("ms", done - t)
+            if dump {
+                for i in kept {
+                    out.write_bytes(l.raw(i.to_u64()))?
+                    out.write_byte('\n')?
+                }
+            }
+        }
+        "search" => {
+            if a.len() < 3 { fail Usage { text: "search FOLDER TEXT" } }
+            let t = std.perf.now_ns()
+            let r = search_tree(a[1], a[2], true)?
+            timed("ms", std.perf.now_ns() - t)
+            std.sys.Stdio.eprintln("hits ${r.hits.len()} entries ${r.entries}")
+            if dump {
+                let paths: Vec<std.bytes.Bytes> = []
+                for i in 0..r.hits.len() { paths.push(bytes_of(r.hits.raw(i))) }
+                paths.sort_by({ x, y => std.bytes.cmp(x, y) })
+                for p in paths {
+                    out.write_bytes(p)?
+                    out.write_byte('\n')?
+                }
+            }
+        }
+        "du" => {
+            let t = std.perf.now_ns()
+            let tree = measure_disk(a[1])?
+            timed("ms", std.perf.now_ns() - t)
+            let r = tree.nodes[0]
+            out.write_str("${r.size} ${r.allocated} ${r.files} ${tree.nodes.len()}\n")?
+        }
+        "dups" => {
+            let t = std.perf.now_ns()
+            let groups = find_duplicates(measure_disk(a[1])?, home_folder())
+            timed("ms", std.perf.now_ns() - t)
+            out.write_str("groups ${groups.len()}\n")?
+            if dump {
+                for g in groups {
+                    out.write_str("${g.size} ")?
+                    for i in 0..g.files.len() {
+                        if i > 0 { out.write_str("|")? }
+                        out.write_bytes(g.files[i].path)?
+                    }
+                    out.write_str("\n")?
+                }
+            }
+        }
+        "copy" => transfer_command(.Copy, a)?
+        "move" => transfer_command(.Move, a)?
+        "delete" => {
+            let paths = absolute(a, 1, a.len())
+            let t = std.perf.now_ns()
+            let done = remove_all(paths, Progress.new())
+            timed("ms", std.perf.now_ns() - t)
+            report(done)?
+        }
+        "sizes" => {
+            for i in 1..a.len() {
+                let n: u64 = 0
+                for k in 0..a[i].len() { n = n * 10 + (a[i].byte(k) - '0').to_u64() }
+                out.write_str("${size_text(n)}\n")?
+            }
+        }
+        "trash" => {
+            let paths = absolute(a, 1, a.len())
+            let t = std.perf.now_ns()
+            let done = Trash.of_user().put(paths, Progress.new())
+            timed("ms", std.perf.now_ns() - t)
+            report(done)?
+        }
+        "trash-all" => {
+            let paths: Vec<std.bytes.Bytes> = []
+            let l = read_folder(a[1])?
+            for i in 0..l.len() { paths.push(child_path(absolute(a, 1, 2)[0], l.raw(i))) }
+            let t = std.perf.now_ns()
+            let done = Trash.of_user().put(paths, Progress.new())
+            timed("ms", std.perf.now_ns() - t)
+            report(done)?
+        }
+        "trash-list" => for item in Trash.of_user().list() {
+            out.write_str("${item.deleted}\t${size_text(item.size)}\t")?
+            out.write_bytes(item.original)?
+            out.write_str("\n")?
+        }
+        "restore" => {
+            // the latest item that came from each path; `--all` for everything
+            let trash = Trash.of_user()
+            let all = trash.list()
+            let wanted: Vec<TrashedItem> = []
+            if a[1] == "all" { wanted = all.clone() } else {
+                for p in absolute(a, 1, a.len()) {
+                    for item in all { if same_path(item.original, p) {
+                        wanted.push(item.clone())
+                        break
+                    } }
+                }
+            }
+            let t = std.perf.now_ns()
+            let done = trash.restore(wanted, Progress.new())
+            timed("ms", std.perf.now_ns() - t)
+            report(done)?
+        }
+        "trash-empty" => {
+            if a.len() < 2 || a[1] != "yes" { fail Usage { text: "trash-empty yes" } }
+            report(Trash.of_user().empty(Progress.new()))?
+        }
+        "rename" => rename_command(a)?
+        "extract" => {
+            let at = absolute(a, 1, 2)[0]
+            let folder = if a.len() > 2 { absolute(a, 2, 3)[0].clone() } else { bytes_of(parent_of(at)) }
+            let _ = try std.os.mkdir_all(text_of(folder))
+            let t = std.perf.now_ns()
+            let made = try { extract_archive(at, folder, password_given(), Progress.new())? } catch { e => fail Usage { text: e.text() } }
+            timed("ms", std.perf.now_ns() - t)
+            out.write_bytes(made)?
+            out.write_byte('\n')?
+        }
+        "list" => {
+            let t = std.perf.now_ns()
+            let items = try { list_archive(absolute(a, 1, 2)[0], password_given())? } catch { e => fail Usage { text: e.text() } }
+            timed("ms", std.perf.now_ns() - t)
+            for i in items {
+                let mark = if i.is_folder { "/" } else if i.link != "" { " -> ${i.link}" } else { "" }
+                out.write_str("${i.size}\t${if i.time is .Some(s) { "$s" } else { "-" }}\t${(i.mode >> 6) & 7}${(i.mode >> 3) & 7}${i.mode & 7}\t${i.path}$mark\n")?
+            }
+        }
+        "show" => {
+            if a.len() < 3 { fail Usage { text: "show ARCHIVE ITEM" } }
+            let bytes = try { read_archived(absolute(a, 1, 2)[0], a[2], MOST_UNPACKED, password_given())? } catch { e => fail Usage { text: e.text() } }
+            out.write_bytes(bytes)?
+        }
+        "pack" | "zip" => {
+            if a.len() < 3 { fail Usage { text: "pack NEW.zip|NEW.7z ITEM..." } }
+            let t = std.perf.now_ns()
+            let made = try { create_archive(absolute(a, 2, a.len()), absolute(a, 1, 2)[0], password_given(), Progress.new())? } catch { e => fail Usage { text: e.text() } }
+            timed("ms", std.perf.now_ns() - t)
+            out.write_bytes(made)?
+            out.write_byte('\n')?
+        }
+        "look" => {
+            let s = look_into(absolute(a, 1, 2)[0], if a.len() > 2 { whole_number(a[2]) } else { 1 })
+            for (key, value) in s.facts { out.write_str("$key: $value\n")? }
+            if s.picture is .Some(p) { out.write_str("Picture: ${p.w} × ${p.h}\n")? }
+            if s.note != "" { out.write_str("${s.note}\n")? }
+            if dump { for l in s.lines { out.write_str("$l\n")? } }
+        }
+        "thumb" => {
+            if a.len() < 3 { fail Usage { text: "thumb FILE NEW.png [SIDE]" } }
+            let t = std.perf.now_ns()
+            let b = (if a.len() > 3 { picture_in(absolute(a, 1, 2)[0], whole_number(a[3]), 1) } else { thumb_of(absolute(a, 1, 2)[0], thumb_folder()) }) ?? fail Usage { text: "there is no picture in ${a[1]}" }
+            timed("ms", std.perf.now_ns() - t)
+            let png = try { image.png_encode(image.Image { w: b.w.to_u32(), h: b.h.to_u32(), pixels: b.rgba.clone() })? } catch { _e => fail Usage { text: "the picture could not be written" } }
+            std.sys.Fs.write(text_of(absolute(a, 2, 3)[0]), png)?
+        }
+        "hash" => {
+            let s = sums_of(absolute(a, 1, 2)[0])?
+            if a.len() > 2 {
+                let which = s.names(a[2])
+                if which == "" { fail Usage { text: "the file has another sum" } }
+                out.write_str("$which\n")?
+            } else { out.write_str("MD5     ${s.md5}\nSHA-1   ${s.sha1}\nSHA-256 ${s.sha256}\nSHA-512 ${s.sha512}\nCRC-32  ${s.crc32}\n")? }
+        }
+        "convert" => {
+            if a.len() < 3 { fail Usage { text: "convert KIND FILE..." } }
+            let paths = absolute(a, 2, a.len())
+            if !is_one_of(conversions_of_all(paths), a[1]) { fail Usage { text: "these files cannot become ${a[1]}" } }
+            let t = std.perf.now_ns()
+            let o = convert_all(paths, a[1], Progress.new())
+            timed("ms", std.perf.now_ns() - t)
+            for d in o.done { out.write_str("${text_of(d.to)}\n")? }
+            report(o)?
+        }
+        "kinds" => for k in conversions_of_all(absolute(a, 1, a.len())) { out.write_str("$k\n")? }
+        "compare" => {
+            if a.len() < 3 { fail Usage { text: "compare FOLDER FOLDER [--contents]" } }
+            let two = absolute(a, 1, 3)
+            let t = std.perf.now_ns()
+            let found = compare_folders(two[0], two[1], a.len() > 3 && a[3] == "--contents", Progress.new())?
+            timed("ms", std.perf.now_ns() - t)
+            for d in found { out.write_str("${if d.kind == .OnlyHere { if d.in_second { "only second" } else { "only first" } } else { std.text.lower(d.kind.text()) }}\t${text_of(d.path)}${if d.is_folder { "/" } else { "" }}\n")? }
+        }
+        "tag" | "tagged" => {
+            let colour: u64 = 7
+            for k in 0..7 { if std.text.lower(TAG_NAMES[k]) == a[1] { colour = k } }
+            if colour == 7 { fail Usage { text: "no colour ${a[1]}" } }
+            let tags = Tags.load(data_folder())
+            if a[0] == "tag" {
+                tags.toggle(absolute(a, 2, a.len()), colour)
+                tags.save()
+            } else { for p in tags.having(colour) { out.write_str("${text_of(p)}\n")? } }
+        }
+        "net" => net_command(a, mut out)?
+        x => fail Usage { text: "unknown command $x; see opah --help" }
+    }
+    (move out).finish()?
+}
+
+fn password_given() -> str needs { std.sys.Env } { std.sys.Env.var("OPAH_PASSWORD") ?? "" }
+
+fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+fn timed(what: str, ns: u64) needs { std.sys.Stdio } {
+    let us = ns / 1000
+    let line = "$what ${us / 1000}."
+    line.push_u64_pad_start(us % 1000, 3, std.text.Char('0'))
+    std.sys.Stdio.eprintln(line)
+}
+
+fn spec_named(key: str) -> SortSpec {
+    let s = SortSpec.default()
+    match key {
+        "size" => s.with_key(.Size)
+        "modified" => s.with_key(.Modified)
+        "type" => s.with_key(.Type)
+        "name-desc" => s.toggled(.Name)
+        _ => s
+    }
+}
+
+/// A listing of the lines of a file, for measuring.
+fn names_in(path: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read(path)?
+    let l = Listing.new()
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            l.push(text.view_of()[from..i], Entry.named())
+            from = i + 1
+        }
+    }
+    l
+}
+
+/// `copy SOURCE... FOLDER`. A name that is taken keeps both; `--replace` and `--skip` decide otherwise.
+fn transfer_command(kind: TransferKind, words: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, FilesSys } fails { std.os.Errno, Usage } {
+    let how: Conflict = .KeepBoth
+    let a: Vec<str> = []
+    for w in words { if w == "--replace" { how = .Replace } else if w == "--skip" { how = .Skip } else { a.push(w.clone()) } }
+    if a.len() < 3 { fail Usage { text: "SOURCE... FOLDER" } }
+    let sources = absolute(a, 1, a.len() - 1)
+    let folder = absolute(a, a.len() - 1, a.len())
+    let t = std.perf.now_ns()
+    let _ = try std.os.mkdir_all(text_of(folder[0]))
+    let plan = try { plan_transfer(kind, sources, folder[0])? } catch {
+        PlanRefused.InsideItself => fail Usage { text: "cannot put a folder inside itself" }
+        PlanRefused.Missing => fail std.os.Errno { code: std.os.ENOENT }
+    }
+    plan.resolve(how)
+    let done = run_transfer(plan, Progress.new())
+    timed("ms", std.perf.now_ns() - t)
+    report(done)?
+}
+
+/// The failures of an operation on standard error; the command fails if there is one.
+fn report(o: Outcome) needs { std.sys.Stdio } fails { std.os.Errno } {
+    for f in o.failures { complain(f.text()) }
+    if o.failures.len() > 0 { fail std.os.Errno { code: o.failures[0].code } }
+}
+
+/// The arguments from `from` to `to` as absolute paths, without the slashes at their ends.
+fn absolute(a: Vec<str>, from: u64, to: u64) -> Vec<std.bytes.Bytes> needs { std.sys.Env, FilesSys } {
+    let here = folder_here()
+    let out: Vec<std.bytes.Bytes> = []
+    for i in from..to {
+        let p = plain_path(a[i])
+        out.push(tidy_path(if is_absolute(p) { bytes_of(p) } else { child_path(here, p) }, false))
+    }
+    out
+}
+
+/// `rename PATTERN ITEM...`: the pattern of the window ("{name}_{n:03}"). All items in one folder.
+fn rename_command(a: Vec<str>) needs { CommandNeeds, Collation } fails { Usage, std.os.Errno } {
+    if a.len() < 3 { fail Usage { text: "rename PATTERN ITEM..." } }
+    let paths = absolute(a, 2, a.len())
+    let folder = bytes_of(parent_of(paths[0]))
+    for p in paths { if parent_of(p) != folder.view_of() { fail Usage { text: "the items must lie in one folder" } } }
+    let l = read_folder(text_of(folder))?
+    let items: Vec<RenameItem> = []
+    let old: Vec<str> = []
+    let is_old: Vec<bool> = Vec.filled(l.len(), false)
+    for p in paths {
+        let found = false
+        for i in 0..l.len() {
+            if l.raw(i) != leaf_of(p) { continue }
+            let e = l.entries[i]
+            found = true
+            is_old[i] = true
+            old.push(l.name(i))
+            items.push(RenameItem { name: l.name(i), is_dir: e.is_dir(), modified_ms: e.modified_ms, created_ms: e.created_ms })
+        }
+        if !found { fail std.os.Errno { code: std.os.ENOENT } }
+    }
+    let others: Vec<str> = []
+    for i in 0..l.len() { if !is_old[i] { others.push(l.name(i)) } }
+    let new: Vec<str> = []
+    for n in new_names(items, .Pattern { text: a[1].clone(), start: 1, step: 1 }, false, others, std.time.wall_ns() / 1000000, Collation.turkish()) {
+        match n {
+            .Is { name } => new.push(name.clone())
+            .Bad { fault } => fail Usage { text: fault.text() }
+        }
+    }
+    report(apply_names(folder, old, new, Progress.new()))?
+}
+
+/// Where the desktop keeps thumbnails.
+pub fn thumb_folder() -> str needs { std.sys.Env } {
+    "${cache_home()}/thumbnails"
+}
+
+fn net_command(a: Vec<str>, mut out: std.io.StdoutWriter) needs { CommandNeeds } fails { std.os.Errno, std.sys.IoError, Usage } {
+    if a.len() < 3 { fail Usage { text: "net ls|get|put|rm|mkdir|mv|mount ADDRESS" } }
+    let secret = password_given()
+    let t = std.perf.now_ns()
+    let progress = Progress.new()
+    match a[1] {
+        "ls" => {
+            let (at, l) = try { net_list(bytes_of(a[2]), secret)? } catch { f => fail Usage { text: f.text() } }
+            timed("ms", std.perf.now_ns() - t)
+            out.write_str("${text_of(at)}\n")?
+            for i in 0..l.len() { out.write_str("${l.entries[i].size}\t${l.name(i)}${if l.entries[i].is_dir() { "/" } else { "" }}\n")? }
+        }
+        "mount" => {
+            let p = try { mount_place(a[2], std.sys.Env.var("OPAH_USER") ?? "", secret)? } catch { f => fail Usage { text: f.text() } }
+            out.write_str("${text_of(p)}\n")?
+        }
+        _ => {
+            let urls: Vec<std.bytes.Bytes> = []
+            let n = a.len()
+            let work: NetWork = match a[1] {
+                "get" => {
+                    for k in 2..n - 1 { urls.push(bytes_of(a[k])) }
+                    .Fetch { folder: absolute(a, n - 1, n)[0].clone() }
+                }
+                "put" => {
+                    urls.push(bytes_of(a[n - 1]))
+                    .Send { paths: absolute(a, 2, n - 1) }
+                }
+                "rm" => {
+                    for k in 2..n { urls.push(bytes_of(a[k])) }
+                    .Remove
+                }
+                "mkdir" => { urls.push(bytes_of(a[2])); .MakeFolder }
+                "mv" => { urls.push(bytes_of(a[2])); .Rename { to: a[n - 1].clone() } }
+                x => fail Usage { text: "unknown command net $x" }
+            }
+            let o = net_work(urls, work, secret, progress)
+            timed("ms", std.perf.now_ns() - t)
+            for d in o.done { out.write_str("${text_of(d.to)}\n")? }
+            report(o)?
+        }
+    }
+}

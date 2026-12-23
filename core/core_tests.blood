@@ -1,0 +1,223 @@
+/// The unit tests of rustyfiles' rf-core for the parts that live here, with the same names and answers.
+namespace opah
+
+fn in_order(names: Vec<str>) -> str needs { Collation } {
+    let out = names.clone()
+    out.sort_by { a, b => natural_cmp(a, b) }
+    std.text.join(out, " ")
+}
+
+/// Both ways to an order: comparing two names, and sorting a listing by its keys.
+fn listed_in_order(names: Vec<str>) -> str needs { Collation } {
+    let l = Listing.new()
+    for n in names { l.push(n, Entry.named()) }
+    let idx: Vec<u32> = []
+    for i in 0..l.len() { idx.push(i.to_u32()) }
+    l.sort(SortSpec.default(), mut idx)
+    let out: Vec<str> = []
+    for i in idx { out.push(l.name(i.to_u64())) }
+    std.text.join(out, " ")
+}
+
+test "natural order" {
+    provide { Collation.CodePoint } {
+        for (names, want) in [
+            (["file10", "File2", "file1", "a", "B", "file02"], "a B file1 File2 file02 file10"),
+            (["dosya10", "Çalışma2", "dosya2", "çalışma10", "Dosya1", "x"], "Çalışma2 çalışma10 Dosya1 dosya2 dosya10 x"),
+            (["Zoo", "bình", "ăn", "an", "đá", "dê"], "an ăn bình đá dê Zoo"),
+            (["ước", "uống", "ơi", "ở", "éclair", "em"], "éclair em ở ơi ước uống"),
+            (["Zebra", "Çanta", "Dosya", "Ceket", "Şeker", "Su"], "Ceket Çanta Dosya Su Şeker Zebra"),
+            (["Tuz", "Ödev", "Ov", "Üzüm", "Uçak", "Vazo"], "Ov Ödev Tuz Uçak Üzüm Vazo"),
+            (["ılık", "iki", "hava", "ğ", "h", "g"], "g ğ h hava ılık iki"),
+            (["苹果", "白菜", "大米", "电脑", "z", "1"], "1 z 大米 电脑 白菜 苹果"),
+        ] {
+            let list: Vec<str> = []
+            for n in names { list.push(n.clone()) }
+            assert in_order(list) == want
+            assert listed_in_order(list) == want
+        }
+        assert natural_cmp("x99999999999999999999999", "x100000000000000000000000") == .Less
+        assert natural_cmp("çay", "cz") == .Greater
+        assert natural_cmp("_test.txt", "1_test.txt") == .Less
+    }
+}
+
+test "the order is the same from both sides" {
+    provide { Collation.CodePoint } {
+        let words = ["a", "B", "_x", "ç", "c", "I", "ı", "i", "İ", "z", "10", "9", "~", "é", "e", "007", "7", "07"]
+        for x in words {
+            for y in words {
+                let there = natural_cmp(x, y)
+                let back = natural_cmp(y, x)
+                assert (there == .Less) == (back == .Greater)
+                assert (there == .Equal) == (back == .Equal)
+            }
+        }
+    }
+}
+
+test "the extension of a name" {
+    for (name, want) in [("a.TXT", "TXT"), (".gitignore", ""), ("noext", ""), ("trailing.", ""), ("photo.jpeg", "jpeg"), ("x.tar.gz", "gz")] {
+        assert name[ext_at(name)..name.len()].clone() == want
+    }
+}
+
+fn finds(query: str, name: str) -> bool {
+    let scratch = std.bytes.Bytes.new()
+    NameTest.filter(query).finds(name, mut scratch)
+}
+
+fn search_finds(query: str, name: str) -> bool {
+    let scratch = std.bytes.Bytes.new()
+    NameTest.search(query).finds(name, mut scratch)
+}
+
+test "turkish, decomposed and arabic names are found" {
+    for (name, query) in [
+        ("İşlem raporu.txt", "işlem"), ("ılık.txt", "ilik"), ("IMG_001.jpg", "ımg"), ("Şeker.txt", "şek"), ("Çalışma", "çalış"),
+        ("cafe\u{301}.pdf", "café"), ("go\u{308}ru\u{308}ntu\u{308}.jpg", "görüntü"), ("ت\u{627}\u{654}مين_المشروع.pdf", "تأمين"),
+        ("بِسْمِ_اللَّهِ.pdf", "بسم"), ("مُشْرُوعـنا.docx", "مشروعنا"), ("ٱلْكِتَاب.pdf", "الكتاب"), ("Report.PDF", "port"),
+    ] { assert finds(query, name) }
+    for (name, query) in [("Şeker.txt", "sek"), ("abc", "x"), ("أحمد.pdf", "احمد"), ("مؤمن.pdf", "مومن"), ("فاتورة.pdf", "فاتوره*")] { assert !finds(query, name) }
+}
+
+test "a search accepts plain spellings" {
+    for (typed, name) in [
+        ("cafe", "cafe\u{301}.pdf"), ("sarki", "Şarkı.mp3"), ("isik", "IŞIK.txt"), ("احمد", "أحمد.pdf"), ("أحمد", "احمد.pdf"),
+        ("ايصال الايجار", "إيصال الإيجار.pdf"), ("اخر", "آخر تقرير.docx"), ("مومن", "مؤمن.pdf"), ("سوال", "سؤال.docx"),
+        ("رييس", "رئيس القسم.pdf"), ("مومن", "مو\u{654}من.pdf"), ("فاتوره", "فاتورة.pdf"), ("مستشفي", "مستشفى.pdf"),
+        ("2026", "تقرير ٢٠٢٦.pdf"), ("٢٠٢٦", "report 2026.pdf"), ("1405", "گزارش ۱۴۰۵.pdf"), ("كتابي", "\u{6A9}تاب\u{6CC}.pdf"),
+    ] { assert search_finds(typed, name) }
+    assert !search_finds("سعيد", "سعد.txt")
+}
+
+test "patterns, expressions and extension words" {
+    for (query, name) in [
+        ("*.txt;*.MD", "Notlar.md"), ("*.*", "README"), ("rapor-??.pdf", "RAPOR-01.pdf"), ("*.pdf", "Rapor.PDF"), ("rap?r*", "Rapor.PDF"),
+        ("pdf", "pdf notes.txt"), ("ext:pdf", "Rapor.PDF"), ("notes ext:txt,md", "pdf notes.txt"), ("re:^rapor-\\d+\\.pdf$", "rapor-12.pdf"),
+        ("RE:^readme", "README.md"), ("re:^a ext:pdf", "a.pdf"), ("re:^rapor-\\d+\\.pdf$;*.md", "notes.md"), ("re:[", "re:[ notes.txt"),
+        ("re:", "re: notes.txt"), ("İŞ*.TXT", "işlem.txt"), ("a;b", "a;b.txt"), ("*", "anything"),
+    ] { assert finds(query, name) }
+    for (query, name) in [
+        ("*.txt", "a.rs"), ("rapor-??.pdf", "rapor-1.pdf"), ("*.pdf", "pdf notes.txt"), ("ext:pdf", "pdf notes.txt"), ("rapor ext:txt", "Rapor.PDF"),
+        ("re:^rapor-\\d+\\.pdf$", "xrapor-12.pdf"), ("re:^a ext:pdf", "a.txt"), ("re:^a ext:pdf", "b.pdf"), ("re:^rapor-\\d+\\.pdf$;*.md", "notes.txt"),
+        ("a;b", "notes.md"), ("-ext:lnk", "x.lnk"),
+    ] { assert !finds(query, name) }
+}
+
+test "sizes" {
+    for (bytes, want) in [
+        (1u64, "1 byte"), (14u64, "14 bytes"), (1536u64, "1.50 KB"), (1048575u64, "1.00 MB"), (1048576u64, "1.00 MB"), (1024000u64, "1000 KB"),
+        (102359u64, "100 KB"), (10236u64, "10.0 KB"),
+    ] { assert size_text(bytes) == want }
+}
+
+fn renamed(names: Vec<str>, rule: RenameRule, whole: bool, others: Vec<str>) -> str needs { std.sys.Clock } {
+    let items: Vec<RenameItem> = []
+    for n in names { items.push(RenameItem { name: n.clone(), is_dir: false, modified_ms: 1700000000000, created_ms: 0 }) }
+    let out: Vec<str> = []
+    for r in new_names(items, rule, whole, others, 1700000000000, false) {
+        match r {
+            .Is { name } => out.push(name.clone())
+            .Bad { fault } => out.push("!${fault.text()}")
+        }
+    }
+    std.text.join(out, "|")
+}
+
+fn counted_names(names: Vec<str>, text: str, start: i64, step: i64) -> str needs { std.sys.Clock } { renamed(names, .Pattern { text: text.clone(), start, step }, false, []) }
+fn changed(name: str, find: str, with: str, any_case: bool, is_regex: bool, whole: bool) -> str needs { std.sys.Clock } { renamed([name.clone()], .Replace { find: find.clone(), with: with.clone(), any_case, is_regex }, whole, []) }
+
+test "renaming by a pattern" {
+    provide { std.sys.Host } {
+        assert counted_names(["a.jpg", "b.jpg", "c.png"], "Tatil_{n:03}", 1, 1) == "Tatil_001.jpg|Tatil_002.jpg|Tatil_003.png"
+        assert counted_names(["a.txt", "b.txt"], "{n:02}-{name}", 10, 5) == "10-a.txt|15-b.txt"
+        assert counted_names(["x.txt", "y.txt"], "f{n}", 99, 1) == "f99.txt|f100.txt"
+        assert counted_names(["a.b"], "{ext}{foo}", 1, 1) == "b{foo}.b"
+        assert counted_names(["a.txt"], "{created}{name}", 1, 1) == "a.txt"
+        assert counted_names(["a", "b"], "{n}", 2, -1) == "2|1"
+        assert counted_names(["a.txt"], "{date}", 1, 1).starts_with("2023-11-1")
+    }
+}
+
+test "renaming by find and replace" {
+    provide { std.sys.Host } {
+        assert changed("IMG_1.jpg", "img", "Foto", true, false, false) == "Foto_1.jpg"
+        assert changed("IMG_1.jpg", "img", "Foto", false, false, false) == "IMG_1.jpg"
+        assert changed("a.txt", "a", "$1", false, false, false) == "$1.txt"
+        assert changed("txt.txt", "txt", "doc", false, false, false) == "doc.txt"
+        assert changed("txt.txt", "txt", "md", false, false, true) == "md.md"
+        assert changed("rapor 2024-03-15.pdf", "(\\d{4})-(\\d{2})-(\\d{2})", "$3.$2.$1", false, true, false) == "rapor 15.03.2024.pdf"
+        assert changed("a", "(", "", false, true, false) == "!${NameFault.BadRegex.text()}"
+    }
+}
+
+test "renaming by letter case, and around a name" {
+    provide { std.sys.Host } {
+        assert renamed(["Hello World.TXT"], .Case { to: .Upper }, false, []) == "HELLO WORLD.TXT"
+        assert renamed(["Hello World.TXT"], .Case { to: .Lower }, false, []) == "hello world.TXT"
+        assert renamed(["hELLO wORLD-foo_bar.txt"], .Case { to: .Title }, false, []) == "Hello World-Foo_Bar.txt"
+        assert renamed(["a.txt", ".env"], .Around { before: "yeni_", after: "_v2" }, false, []) == "yeni_a_v2.txt|yeni_.env_v2"
+        assert cased_text("işlem ılık windows", .Upper, true) == "İŞLEM ILIK WINDOWS"
+        assert cased_text("İZMİR WINDOWS README", .Lower, true) == "izmir windows readme"
+        assert cased_text("istanbul", .Upper, false) == "ISTANBUL"
+        assert cased_text("şİMDİ readME", .Title, true) == "Şimdi Readme"
+    }
+}
+
+test "names that stop a rename" {
+    provide { std.sys.Host } {
+        let twice = "!${NameFault.Duplicate.text()}"
+        assert counted_names(["a.txt", "b.txt"], "same", 1, 1) == "$twice|$twice"
+        assert changed("a.txt", "a", "x:y", false, false, false).starts_with("!")
+        assert renamed(["a"], .Pattern { text: "keep", start: 1, step: 1 }, false, ["KEEP"]) == "!${NameFault.Exists.text()}"
+        for name in ["NUL.txt", "con", "CONIN$", "conout$.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] { assert name_fault(name) is .Some(NameFault.Reserved) }
+        for name in ["console", "COM10", "CONSOLE", "COM¹0"] { assert name_fault(name) is .None }
+        assert name_fault("a.") is .Some(NameFault.BadEnd)
+        assert name_fault("") is .Some(NameFault.Empty)
+        assert name_fault("a".repeat(255)) is .None
+        assert name_fault("a".repeat(256)) is .Some(NameFault.TooLong)
+        assert name_fault("😀".repeat(127)) is .None
+        assert name_fault("😀".repeat(128)) is .Some(NameFault.TooLong)
+    }
+}
+
+fn steps_text(from: Vec<str>, to: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in rename_steps(from, to, { i => "~$i" }) { out.push("${s.from}>${s.to}") }
+    std.text.join(out, " ")
+}
+
+test "renames that swap names go through a third one" {
+    assert steps_text(["a", "b"], ["b", "a"]) == "a>~0 b>~1 ~0>b ~1>a"
+    assert steps_text(["a.txt"], ["A.txt"]) == "a.txt>A.txt"
+    assert steps_text(["same"], ["same"]) == ""
+}
+
+test "a name with characters windows refuses is tidied as written" {
+    for (name, want) in [
+        ("Report: draft 2026?.txt", "Report - draft 2026.txt"), ("Notes: Q4 \"final\"", "Notes - Q4 'final'"), ("Episode 1 : The Beginning", "Episode 1 - The Beginning"),
+        ("AC/DC 1\\2 | live", "AC-DC 1-2 - live"), ("what? <why>*", "what why"), ("trailing dots..  ", "trailing dots"), ("a\tb", "ab"), ("fine name.txt", "fine name.txt"), ("???", ""),
+    ] { assert tidy_name(name) == want }
+}
+
+test "a percent in a name is not mistaken for an escape" {
+    for path in ["/a b/c%20d", "/100%", "/ğ/é.txt", "/plain-name_1.2~x"] { assert unescape_path(escape_path(path)).view_of().to_vec() == bytes_of(path).view_of().to_vec() }
+    assert escape_path(b"/a b/c%20d") == "/a%20b/c%2520d"
+}
+
+test "an archive cannot name a path outside its folder" {
+    for path in ["a/b.txt", "a..b", "..."] { assert stays_inside(path) }
+    for path in ["", "/etc/passwd", "../x", "a/../../x", "a\\..\\x"] { assert !stays_inside(path) }
+    assert link_stays_inside("a/link", "../b")
+    assert !link_stays_inside("a/link", "../../b")
+    assert !link_stays_inside("link", "/etc")
+}
+
+test "a zip time is read back as it was written" {
+    provide { std.sys.Host } {
+        for s in [1721042056i64, 1609553046i64, 1000000000i64] { assert time_of_dos(dos_time(s)) == .Some(s) }
+        assert dos_time(100000) == 0x00210000
+        assert time_of_dos(0) is .None
+    }
+}

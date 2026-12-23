@@ -1,0 +1,67 @@
+/// Sizes and dates as the user reads them.
+namespace opah
+
+const UNITS: [str; 6] = ["bytes", "KB", "MB", "GB", "TB", "PB"]
+
+/// "812 bytes", "1.50 MB": three digits that matter.
+pub fn size_text(bytes: u64) -> str {
+    if bytes == 1 { return "1 byte" }
+    if bytes < 1024 { return "$bytes bytes" }
+    let v = bytes.to_f64()
+    let u: u64 = 0
+    while v >= 1024.0 && u < 5 {
+        v /= 1024.0
+        u += 1
+    }
+    // ("1024 KB" is 1.00 MB)
+    if u < 5 && v >= 1023.5 {
+        v /= 1024.0
+        u += 1
+    }
+    let decimals: u64 = if v >= 99.95 { 0 } else if v >= 9.995 { 1 } else { 2 }
+    let rounded = half_up(v, decimals)
+    "$rounded ${UNITS[u]}"
+}
+
+/// A number with so many decimals, a half rounded away from 0.
+fn half_up(v: f64, decimals: u64) -> str {
+    let scale: f64 = if decimals == 0 { 1.0 } else if decimals == 1 { 10.0 } else { 100.0 }
+    let whole = if decimals == 0 { v } else { (v * scale + 0.5).floor() / scale }
+    std.text.fmt_f64_fixed_ties_even(whole, decimals)
+}
+
+@derive(Copy, Eq)
+pub enum DateStyle {
+    /// "5 min ago" for a week, then the local date.
+    Relative
+    Local
+    /// 2026-12-23 14:05
+    Iso
+}
+
+/// A date for a column. Nothing for a file without one.
+pub fn date_text(ms: i64, style: DateStyle, now_ms: i64) -> str needs { std.sys.Clock } {
+    if ms == 0 || is_dos_start(ms) { return "" }
+    let ago = (now_ms - ms) / 1000
+    if style == .Relative && ago >= 0 && ago < 7 * 86400 {
+        if ago < 45 { return "just now" }
+        let minutes = std.num.max(1i64, (ago + 30) / 60)
+        if minutes < 60 { return "$minutes min ago" }
+        if ago < 86400 { return "${std.num.max(1i64, ago / 3600)} h ago" }
+        return "${ago / 86400} d ago"
+    }
+    local_text(ms, if style == .Iso { "%Y-%m-%d %H:%M" } else { "%d.%m.%Y %H:%M" })
+}
+
+/// Local midnight on 1 January 1980: what a file without a time has on a FAT volume or in a zip.
+fn is_dos_start(ms: i64) -> bool needs { std.sys.Clock } {
+    let utc: i64 = 315532800000
+    if ms < utc - 86400000 || ms > utc + 86400000 || ms % 1000 != 0 { return false }
+    local_text(ms, "%Y-%m-%d %H:%M:%S") == "1980-01-01 00:00:00"
+}
+
+pub fn local_text(ms: i64, format: str) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms * 1000000 }
+    let civil = try { std.time.local(t)? } catch { std.sys.IoError { .. } => std.time.utc(t) }
+    std.time.format_civil(civil, format)
+}

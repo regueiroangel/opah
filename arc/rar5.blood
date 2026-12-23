@@ -1,0 +1,318 @@
+/// The compression of RAR 5 and 7. After rarchive (MIT, Copyright (c) 2026 Özer Güzel).
+namespace opah
+
+const RAR5_MAIN: u64 = 306
+const RAR5_LENGTHS: u64 = 44
+const RAR5_MOST_FILTER: u64 = 0x400000
+
+@derive(Copy, Eq)
+enum RarFilterKind { Delta { channels: u64 }, Calls, CallsAndJumps, Arm }
+
+@derive(Copy)
+struct RarFilter { start: u64, len: u64, kind: RarFilterKind }
+
+struct Rar5Tables { main: HighCodes, dist: HighCodes, align: HighCodes, len: HighCodes, use_align: bool }
+
+/// What one member leaves for the next one of a solid archive.
+struct Rar5 { reps: [u64; 4], last_len: u64, tables: Option<Rar5Tables>, filters: Vec<RarFilter>, scratch: Vec<u8> }
+
+fn Rar5.new() -> Rar5 { Rar5 { reps: [0; 4], last_len: 0, tables: .None, filters: [], scratch: [] } }
+
+/// Unpacks a member of `size` bytes. `newer` is the coding RAR 7 has for large dictionaries.
+fn Rar5.unpack(mut d: Rar5, src: [u8], size: u64, newer: bool, solid: bool, mut w: Window, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    if !solid {
+        d.reps = [0; 4]
+        d.last_len = 0
+        d.tables = .None
+    }
+    d.filters.clear()
+    let start = w.position()
+    let end = start + size
+    w.sent = w.at
+    let at: u64 = 0
+    while w.position() < end {
+        if at + 3 > src.len { fail ArchiveFault.NotRead }
+        let flags = src[at]
+        let size_bytes = ((flags >> 3) & 3).to_u64() + 1
+        if size_bytes == 4 || at + 2 + size_bytes > src.len { fail ArchiveFault.NotRead }
+        let sum = flags ^ src[at + 1]
+        let packed: u64 = 0
+        for i in 0..size_bytes {
+            let v = src[at + 2 + i]
+            sum = sum ^ v
+            packed |= v.to_u64() << (i * 8)
+        }
+        at += 2 + size_bytes
+        if sum != 0x5a || packed > src.len - at { fail ArchiveFault.NotRead }
+        let block = src[at..at + packed]
+        at += packed
+        let bits = if packed == 0 { 0 } else { (packed - 1) * 8 + (flags & 7).to_u64() + 1 }
+        let b = HighBits.new(0)
+        if flags & 0x80 != 0 { d.tables = .Some(rar5_tables(block, mut b, bits, newer)?) }
+        let .Some(t) = std.mem.take(mut d.tables) else { fail ArchiveFault.NotRead }
+        while b.position() < bits && w.position() < end {
+            w.make_room()
+            let stop = std.num.min<u64>(std.num.min<u64>(end - w.gone, w.end()), w.at + 1048576)
+            d.run(block, mut b, t, bits, mut w, stop)?
+            if w.position() > end { w.at = end - w.gone }
+            d.send(mut w, start, { x => sink(x) })?
+        }
+        d.tables = .Some(t)
+        if flags & 0x40 != 0 { break }
+    }
+    if w.position() != end { fail ArchiveFault.NotRead }
+    // (a filter that reaches beyond the end was never meant to run)
+    d.filters.clear()
+    if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+}
+
+fn rar5_tables(src: [u8], mut b: HighBits, end: u64, newer: bool) -> Rar5Tables fails { ArchiveFault } {
+    let level: [u8; 20] = [0; 20]
+    let i: u64 = 0
+    while i < 20 {
+        let l = b.read(src, 4)
+        if l == 15 {
+            let n = b.read(src, 4)
+            if n > 0 {
+                i += n + 2
+                continue
+            }
+        }
+        level[i] = l.to_u8()
+        i += 1
+    }
+    let Some(lh) = HighCodes.new(level) else { fail ArchiveFault.NotRead }
+    let dist_size: u64 = if newer { 80 } else { 64 }
+    let total = RAR5_MAIN + dist_size + 16 + RAR5_LENGTHS
+    let lens: Vec<u8> = Vec.filled(total, 0u8)
+    i = 0
+    while i < total {
+        if b.position() > end { fail ArchiveFault.NotRead }
+        b.fill(src)
+        let n = lh.next(mut b)
+        if n < 16 {
+            lens[i] = n.to_u8()
+            i += 1
+            continue
+        }
+        if n > 19 || n < 18 && i == 0 { fail ArchiveFault.NotRead }
+        let count = if n & 1 == 0 { 3 + b.take(3) } else { 11 + b.take(7) }
+        let to = std.num.min<u64>(i + count, total)
+        if n < 18 { for k in i..to { lens[k] = lens[i - 1] } }
+        i = to
+    }
+    if b.position() > end { fail ArchiveFault.NotRead }
+    let l: [u8] = lens.view_of()
+    let at = RAR5_MAIN + dist_size
+    let Some(main) = HighCodes.new(l[0..RAR5_MAIN]) else { fail ArchiveFault.NotRead }
+    let Some(dist) = HighCodes.new(l[RAR5_MAIN..at]) else { fail ArchiveFault.NotRead }
+    let Some(align) = HighCodes.new(l[at..at + 16]) else { fail ArchiveFault.NotRead }
+    let Some(len) = HighCodes.new(l[at + 16..total]) else { fail ArchiveFault.NotRead }
+    let use_align = false
+    for k in at..at + 16 { if l[k] != 0 && l[k] != 4 { use_align = true } }
+    Rar5Tables { main, dist, align, len, use_align }
+}
+
+@inline
+@overflow(wrap)
+fn rar5_length(mut b: HighBits, slot: u64) -> u64 {
+    if slot < 8 { return slot + 2 }
+    let bits = (slot >> 2) - 1
+    ((4 | (slot & 3)) << bits) + 2 + b.take(bits)
+}
+
+@overflow(wrap)
+fn Rar5.run(mut d: Rar5, src: [u8], mut bits: HighBits, t: Rar5Tables, end: u64, mut w: Window, stop: u64) fails { ArchiveFault } {
+    let b = bits
+    let at = w.at
+    let out: [u8] = w.buf.view_of_mut()
+    let dict = w.dict
+    let gone = w.gone
+    let r0 = d.reps[0]
+    let r1 = d.reps[1]
+    let r2 = d.reps[2]
+    let r3 = d.reps[3]
+    let last = d.last_len
+    while at < stop && b.position() < end {
+        b.fill(src)
+        let sym = t.main.next(mut b)
+        if sym < 256 {
+            out[at] = sym.to_u8()
+            at += 1
+            continue
+        }
+        let len: u64 = 0
+        if sym >= 262 {
+            if sym >= RAR5_MAIN { fail ArchiveFault.NotRead }
+            len = rar5_length(mut b, sym - 262)
+            b.fill(src)
+            let slot = t.dist.next(mut b)
+            if slot >= 80 { fail ArchiveFault.NotRead }
+            b.fill(src)
+            let dist = slot + 1
+            if slot >= 4 {
+                let n = (slot - 2) >> 1
+                dist = ((2 | (slot & 1)) << n) + 1
+                if n >= 4 && t.use_align {
+                    if n > 36 {
+                        dist += b.take(n - 36) << 36
+                        b.fill(src)
+                        dist += b.take(32) << 4
+                    } else if n > 4 {
+                        dist += b.take(n - 4) << 4
+                    }
+                    b.fill(src)
+                    let low = t.align.next(mut b)
+                    if low >= 16 { fail ArchiveFault.NotRead }
+                    dist += low
+                } else if n > 32 {
+                    dist += b.take(n - 32) << 32
+                    b.fill(src)
+                    dist += b.take(32)
+                } else {
+                    dist += b.take(n)
+                }
+            }
+            if dist > 0x100 { len += 1 }
+            if dist > 0x2000 { len += 1 }
+            if dist > 0x40000 { len += 1 }
+            r3 = r2
+            r2 = r1
+            r1 = r0
+            r0 = dist
+            last = len
+        } else if sym == 256 {
+            d.read_filter(src, mut b, gone + at)?
+            continue
+        } else if sym == 257 {
+            if last == 0 { continue }
+            len = last
+        } else {
+            let dist = r0
+            if sym == 259 { dist = r1 } else if sym == 260 { dist = r2 } else if sym == 261 { dist = r3 }
+            let slot = t.len.next(mut b)
+            if slot >= RAR5_LENGTHS { fail ArchiveFault.NotRead }
+            b.fill(src)
+            len = rar5_length(mut b, slot)
+            if sym == 261 { r3 = r2 }
+            if sym >= 260 { r2 = r1 }
+            if sym >= 259 { r1 = r0 }
+            r0 = dist
+            last = len
+        }
+        if r0 == 0 || r0 > at || r0 > dict { fail ArchiveFault.NotRead }
+        copy_back(mut out, at, r0, len)
+        at += len
+    }
+    bits = b
+    w.at = at
+    d.reps = [r0, r1, r2, r3]
+    d.last_len = last
+}
+
+fn Rar5.read_filter(mut d: Rar5, src: [u8], mut b: HighBits, place: u64) fails { ArchiveFault } {
+    let v: [u64; 2] = [0; 2]
+    for i in 0..2 {
+        let n = b.read(src, 2) + 1
+        for k in 0..n { v[i] |= b.read(src, 8) << (k * 8) }
+    }
+    let kind: RarFilterKind = match b.read(src, 3) {
+        0 => .Delta { channels: b.read(src, 5) + 1 }
+        1 => .Calls
+        2 => .CallsAndJumps
+        3 => .Arm
+        _ => fail ArchiveFault.NotRead
+    }
+    if v[1] > RAR5_MOST_FILTER || d.filters.len() >= 8192 { fail ArchiveFault.NotRead }
+    d.filters.push(RarFilter { start: place + v[0], len: v[1], kind })
+}
+
+/// Hands over what no filter waits for.
+fn Rar5.send(mut d: Rar5, mut w: Window, start: u64, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    while w.sent < w.at {
+        let sent = w.gone + w.sent
+        if d.filters.len() > 0 {
+            let f = d.filters[0]
+            if f.len == 0 || f.start < sent {
+                d.drop_filter()
+                continue
+            }
+            if f.start < w.position() {
+                if sent < f.start {
+                    if !sink(w.buf.view_of()[w.sent..f.start - w.gone]) { fail ArchiveFault.Stopped }
+                    w.sent = f.start - w.gone
+                }
+                if f.start + f.len > w.position() { return }
+                let from = f.start - w.gone
+                d.scratch.clear()
+                d.scratch.push_bytes(w.buf.view_of()[from..from + f.len])
+                undo_rar_filter(mut d.scratch, f.kind, (f.start - start).to_u32())
+                if !sink(d.scratch.view_of()) { fail ArchiveFault.Stopped }
+                w.sent = from + f.len
+                d.drop_filter()
+                continue
+            }
+        }
+        if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+    }
+}
+
+@overflow(wrap)
+fn undo_rar_filter(mut data: Vec<u8>, kind: RarFilterKind, place: u32) {
+    match kind {
+        .Delta { channels } => data = undo_rar_delta(data.view_of(), channels)
+        .Arm => {
+            let b: [u8] = data.view_of_mut()
+            let i: u64 = 0
+            while i + 3 < b.len {
+                if b[i + 3] == 0xeb {
+                    let v = std.bytes.load_u32_le(b, i)
+                    std.bytes.store_u32_le_slice(mut b, i, (v & 0xff000000) | ((v - (place + i.to_u32()) / 4) & 0xffffff))
+                }
+                i += 4
+            }
+        }
+        _ => {
+            if data.len() <= 4 { return }
+            let b: [u8] = data.view_of_mut()
+            let mask: u8 = if kind == .CallsAndJumps { 0xfe } else { 0xff }
+            let i: u64 = 0
+            while i < b.len - 4 {
+                if b[i] & mask != 0xe8 {
+                    i += 1
+                    continue
+                }
+                let offset = (place + i.to_u32() + 1) & 0xffffff
+                let v = std.bytes.load_u32_le(b, i + 1)
+                if v & 0x80000000 != 0 {
+                    if (v + offset) & 0x80000000 == 0 { std.bytes.store_u32_le_slice(mut b, i + 1, v + 0x1000000) }
+                } else if v < 0x1000000 {
+                    std.bytes.store_u32_le_slice(mut b, i + 1, v - offset)
+                }
+                i += 5
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn undo_rar_delta(data: [u8], channels: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(data.len, 0u8)
+    let from: u64 = 0
+    for c in 0..channels {
+        let v: u8 = 0
+        let i = c
+        while i < data.len {
+            v = v - data[from]
+            out[i] = v
+            from += 1
+            i += channels
+        }
+    }
+    out
+}
+
+fn Rar5.drop_filter(mut d: Rar5) {
+    d.filters.copy_within(0, 1, d.filters.len() - 1)
+    d.filters.truncate(d.filters.len() - 1)
+}

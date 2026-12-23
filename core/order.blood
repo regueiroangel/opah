@@ -1,0 +1,226 @@
+/// Sorting a listing. Every order is reduced to unsigned words: the sort key is one word, a name is its natural key read eight
+/// bytes at a time, and words go through a radix sort. Only items alike so far look at their next eight bytes.
+namespace opah
+
+@derive(Copy, Eq)
+pub enum SortKey { Name, Modified, Created, Size, Type }
+
+@derive(Copy, Eq)
+pub enum FoldersPlace { First, Last, Mixed }
+
+@derive(Copy, Eq)
+pub struct SortSpec {
+    pub key: SortKey,
+    pub descending: bool,
+    pub folders: FoldersPlace,
+}
+
+pub fn SortSpec.default() -> SortSpec { SortSpec { key: .Name, descending: false, folders: .First } }
+
+/// Choosing a key from a menu: the same key changes nothing; a new one starts with the newest or biggest first, names from A.
+pub fn SortSpec.with_key(s: SortSpec, key: SortKey) -> SortSpec {
+    if s.key == key { return s }
+    SortSpec { key, descending: key == .Modified || key == .Created || key == .Size, folders: s.folders }
+}
+
+/// A click on a column header: the same key turns around.
+pub fn SortSpec.toggled(s: SortSpec, key: SortKey) -> SortSpec {
+    if s.key == key { return SortSpec { key, descending: !s.descending, folders: s.folders } }
+    s.with_key(key)
+}
+
+@derive(Copy)
+struct Item { word: u64, at: u32 }
+
+/// Where the key of an entry lies in [[Keys.bytes]].
+@derive(Copy)
+struct Span { at: u32, end: u32 }
+
+/// The keys of the names being sorted, end to end, and a span per entry of the listing.
+struct Keys {
+    bytes: std.bytes.Bytes,
+    spans: Vec<Span>,
+}
+
+/// Sorts the indices `idx` into `l`.
+pub fn Listing.sort(l: Listing, spec: SortSpec, mut idx: Vec<u32>) needs { Collation } {
+    if idx.len() < 2 { return }
+    let folders: Vec<u32> = []
+    let files: Vec<u32> = []
+    if spec.folders == .Mixed {
+        files = move idx
+    } else {
+        for i in idx {
+            if l.entries[i.to_u64()].is_dir() { folders.push(i) } else { files.push(i) }
+        }
+    }
+    let scratch: Vec<Item> = []
+    sort_group(l, spec, mut folders, mut scratch)
+    sort_group(l, spec, mut files, mut scratch)
+    if spec.folders == .Last {
+        files.append_copy(folders)
+        idx = move files
+    } else {
+        folders.append_copy(files)
+        idx = move folders
+    }
+}
+
+fn sort_group(l: Listing, spec: SortSpec, mut idx: Vec<u32>, mut scratch: Vec<Item>) needs { Collation } {
+    if idx.len() < 2 { return }
+    let items: Vec<Item> = Vec.with_capacity(idx.len())
+    if spec.key == .Name || spec.key == .Type {
+        let keys = name_keys(l, idx, spec.key == .Type)
+        for i in idx { items.push(Item { word: keys.word(i, 0), at: i }) }
+        sort_words(l, keys, mut items, mut scratch, 0, 0, items.len())
+    } else {
+        for i in idx {
+            let e = l.entries[i.to_u64()]
+            let word = match spec.key {
+                .Modified => signed(e.modified_ms)
+                .Created => signed(e.created_ms)
+                _ => e.size
+            }
+            items.push(Item { word, at: i })
+        }
+        radix(mut items, mut scratch, 0, items.len())
+        sort_ties(l, mut items, mut scratch)
+    }
+    let n = items.len()
+    if spec.descending {
+        for k in 0..n { idx[k] = items[n - 1 - k].at }
+    } else {
+        for k in 0..n { idx[k] = items[k].at }
+    }
+}
+
+/// Maps the order of signed numbers to that of unsigned ones.
+@inline
+fn signed(x: i64) -> u64 { x.to_u64() ^ 0x8000000000000000 }
+
+/// Items with the same date or size, by name.
+fn sort_ties(l: Listing, mut items: Vec<Item>, mut scratch: Vec<Item>) needs { Collation } {
+    let from: u64 = 0
+    while from < items.len() {
+        let to = from + 1
+        while to < items.len() && items[to].word == items[from].word { to += 1 }
+        if to - from > 1 {
+            let tied: Vec<u32> = Vec.with_capacity(to - from)
+            for k in from..to { tied.push(items[k].at) }
+            let keys = name_keys(l, tied, false)
+            for k in from..to { items[k].word = keys.word(items[k].at, 0) }
+            sort_words(l, keys, mut items, mut scratch, 0, from, to)
+        }
+        from = to
+    }
+}
+
+fn name_keys(l: Listing, idx: Vec<u32>, by_type: bool) -> Keys needs { Collation } {
+    let bytes = std.bytes.Bytes.with_capacity(l.names.len() * 2 + 8)
+    let spans: Vec<Span> = Vec.filled(l.entries.len(), Span { at: 0, end: 0 })
+    let turkish = Collation.turkish()
+    for i in idx {
+        let at = bytes.len().to_u32()
+        if by_type {
+            push_lower(l.ext(i.to_u64()), mut bytes)
+            bytes.push_byte(0)
+        }
+        push_natural_key(l.raw(i.to_u64()), turkish, mut bytes)
+        spans[i.to_u64()] = Span { at, end: bytes.len().to_u32() }
+    }
+    // (so that a whole word can be read at the end of the last key)
+    bytes.push_u64_be(0)
+    Keys { bytes, spans }
+}
+
+/// The eight bytes at `depth` of the key of entry `i`, 0 beyond its end.
+@inline
+fn Keys.word(k: Keys, i: u32, depth: u64) -> u64 {
+    let s = k.spans[i.to_u64()]
+    let at = s.at.to_u64() + depth
+    let left = s.end.to_u64() - at
+    let word = std.bytes.load_u64_be(k.bytes, at)
+    if left >= 8 { word } else { word & ~(0xFFFFFFFFFFFFFFFF >> (left * 8)) }
+}
+
+/// Sorts `items[from..to]`, alike in the first `depth` bytes of their keys and with the next eight in `word`.
+fn sort_words(l: Listing, keys: Keys, mut items: Vec<Item>, mut scratch: Vec<Item>, depth: u64, from: u64, to: u64) {
+    radix(mut items, mut scratch, from, to)
+    let a = from
+    while a < to {
+        let word = items[a].word
+        let b = a + 1
+        while b < to && items[b].word == word { b += 1 }
+        if b - a > 1 {
+            if keys.ends(items[a].at, depth + 8) {
+                // the same key: names that differ in case or in accents of the same letter, by their exact bytes
+                std.slice.sort_unstable_by(mut items[a..b], { x, y => std.bytes.cmp(l.raw(x.at.to_u64()), l.raw(y.at.to_u64())) })
+            } else {
+                for k in a..b { items[k].word = keys.word(items[k].at, depth + 8) }
+                sort_words(l, keys, mut items, mut scratch, depth + 8, a, b)
+            }
+        }
+        a = b
+    }
+}
+
+/// Whether the key of entry `i` is at most `depth` bytes long.
+fn Keys.ends(k: Keys, i: u32, depth: u64) -> bool {
+    let s = k.spans[i.to_u64()]
+    s.at.to_u64() + depth >= s.end.to_u64()
+}
+
+const RADIX_MIN: u64 = 256
+
+/// Sorts `items[from..to]` by `word`: least significant byte first, skipping the bytes all items share.
+fn radix(mut items: Vec<Item>, mut scratch: Vec<Item>, from: u64, to: u64) {
+    let n = to - from
+    if n < RADIX_MIN {
+        quick(mut items[from..to])
+        return
+    }
+    let any: u64 = 0
+    let first = items[from].word
+    let sorted = true
+    let last = first
+    for x in items[from..to] {
+        any |= x.word ^ first
+        sorted = sorted && last <= x.word
+        last = x.word
+    }
+    if sorted { return }
+    if scratch.len() < items.len() { scratch = Vec.filled(items.len(), Item { word: 0, at: 0 }) }
+    let away = false
+    let shift: u64 = 0
+    while shift < 64 {
+        if (any >> shift) & 255 != 0 {
+            if away { scatter(scratch[from..to], mut items[from..to], shift) } else { scatter(items[from..to], mut scratch[from..to], shift) }
+            away = !away
+        }
+        shift += 8
+    }
+    if away {
+        for i in from..to { items[i] = scratch[i] }
+    }
+}
+
+/// One pass: `xs` in the order of one byte of their words, items with the same byte as they lay.
+fn scatter(xs: [Item], mut out: [Item], shift: u64) {
+    let counts: [u32; 256] = [0u32; 256]
+    for x in xs { counts[(x.word >> shift) & 255] += 1 }
+    let sum: u32 = 0
+    for c in 0..256u64 {
+        let k = counts[c]
+        counts[c] = sum
+        sum += k
+    }
+    for x in xs {
+        let d = (x.word >> shift) & 255
+        out[counts[d].to_u64()] = x
+        counts[d] += 1
+    }
+}
+
+fn quick(mut xs: [Item]) {
+    std.slice.sort_unstable_by(mut xs, { a, b => a.word.cmp(b.word) })
+}

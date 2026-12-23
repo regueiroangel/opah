@@ -1,0 +1,67 @@
+namespace opah
+
+const EDITOR: str = "[Desktop Entry]\nType=Application\nName=Text Editor\nName[es]=Editor de texto\nName[es_MX]=Editor\nIcon=org.gnome.TextEditor\nExec=gnome-text-editor %U\nKeywords=write;notepad;\n[Desktop Action new]\nName=New\n"
+
+fn read_as(id: str, language: str) -> Program {
+    program_of(id, "/x.desktop", EDITOR, language) ?? Program { id: "", name: "", about: "", words: "", file: "", icon: "", mark: "" }
+}
+
+test "a program is read in the user's language, and hidden ones are left out" {
+    let p = read_as("org.gnome.TextEditor", "es-ES")
+    assert p.name == "Editor de texto" && p.icon == "org.gnome.TextEditor" && p.words.contains("notepad")
+    assert read_as("a", "es-MX").name == "Editor"
+    assert read_as("a", "de-DE").name == "Text Editor"
+    assert program_of("a", "/x", EDITOR.replace("Exec=", "NoDisplay=true\nExec="), "es-ES") is .None
+    assert program_of("a", "/x", EDITOR.replace("Type=Application", "Type=Link"), "es-ES") is .None
+}
+
+test "a program runs if a unit carries its whole name" {
+    let p = read_as("t3-code", "")
+    assert runs_in(p, ["app-gnome-t3\\x2dcode-4711.scope"])
+    assert runs_in(p, ["app-t3\\x2dcode@8f2a.service"])
+    assert !runs_in(p, ["app-gnome-t3\\x2dcode\\x2dbeta-4711.scope", "app-other-1.scope"])
+    assert !runs_in(p, [])
+}
+
+test "answers of the system's tools are taken apart" {
+    assert numbers_in("Volume: 0.45 [MUTED] 12") == [0, 45, 12]
+    assert numbers_in("none").is_empty()
+    assert quoted_parts("a(ss) 2 \"one two\" \"say \\\"hi\\\"\"") == ["one two", "say \"hi\""]
+}
+
+test "a wallpaper keeps its middle and takes the shape of the screen" {
+    let wide = Bitmap { w: 8, h: 2, rgba: Vec.filled(64, 0u8) }
+    wide.rgba[4 * 3] = 200
+    let cut = cut_to_shape(wide, 100.0, 100.0)
+    assert cut.w == 2 && cut.h == 2 && cut.rgba.len() == 16 && cut.rgba[0] == 200
+}
+
+test "paths know where they lie" {
+    assert text_of(parent_of("/a/b")) == "/a" && text_of(parent_of("/a")) == "/" && text_of(leaf_of("/a/b c")) == "b c"
+    assert lies_in("/a/b", "/a") && lies_in("/a", "/a") && lies_in("/a", "/") && !lies_in("/ab", "/a")
+    assert is_absolute("/x") && !is_absolute("x") && top_len("/x") == 1 && top_len("x") == 0
+}
+
+test "a record of the recycle bin of Windows reads back" {
+    for name in ["/t/one.txt", "/ñ/日本 😀.txt"] {
+        let b = bin_record(bytes_of(name), 1234567890123, 133800000000000000)
+        assert b.byte(0) == 2 && b.len() % 2 == 0
+        let (path, size, when) = read_bin_record(b) ?? (std.bytes.Bytes.new(), 0, 0)
+        assert text_of(path) == name && size == 1234567890123 && when == 133800000000000000
+    }
+    assert read_bin_record(b"short") is .None
+    assert sid_text([1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0]) == "S-1-5-21-1000"
+    assert sid_text([1, 9, 0]) == ""
+}
+
+test "names that Windows reads as something else are known" {
+    for part in ["C:", "a:b", "..", ".. ", "...", ". ."] { assert trips_windows(part) }
+    for part in ["a..b", ".hidden", "a.", "."] { assert !trips_windows(part) }
+}
+
+test "tidy paths" {
+    for (from, to, up) in [("/a/./b//c/", "/a/b/c", "/a/b/c"), ("/a/b/../c", "/a/b/../c", "/a/c"), ("/../..", "/../..", "/"), ("/", "/", "/"), ("/a/..", "/a/..", "/"), ("/.x/..y", "/.x/..y", "/.x/..y"), ("/a/b/c/../..", "/a/b/c/../..", "/a")] {
+        assert text_of(tidy_path(bytes_of(from), false)) == to
+        assert text_of(tidy_path(bytes_of(from), true)) == up
+    }
+}

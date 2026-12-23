@@ -1,0 +1,384 @@
+/// The dock: a bar at the lower edge of the screen with the start panel, a search box, the programs that are pinned or run, and the state of the
+/// system. It is one window: a bar that grows over the whole screen while a panel is open, clear where nothing is drawn.
+namespace opah
+
+pub const BAR_H: f32 = 60.0
+const SIDE_CELL: f32 = 268.0
+const CELL_W: f32 = 46.0
+const START_W: f32 = 452.0
+const CENTER_W: f32 = 336.0
+const HITS: u64 = 7
+
+@derive(Copy, Eq)
+pub enum Popup { No, Start, All, Power, Center, Search, Menu }
+
+pub enum DockIcon { Waits, None, Ready { id: ui.ImageId, w: f32, h: f32 } }
+
+pub enum DockDo {
+    Open { popup: Popup }
+    Close
+    /// Looks for the results of jobs.
+    Poll
+    Run { at: u64 }
+    Recent { at: u64 }
+    Place { path: str }
+    Change { what: Change }
+    /// The two sliders: 0 sound, 1 light.
+    Slide { which: u8, part: f32, ends: bool }
+    Menu { at: u64, x: f32 }
+    Pin { at: u64 }
+    Scroll { to: f32 }
+    Web
+    Quit
+}
+
+pub enum DockJob {
+    Programs { language: str }
+    Icon { id: str, name: str }
+    System { closely: bool }
+    Units
+    Change { what: Change }
+    Run { program: Program }
+}
+
+pub enum DockDone {
+    Programs { list: Vec<Program>, liked: Vec<str> }
+    Icon { id: str, picture: Option<Bitmap> }
+    System { now: System }
+    Units { list: Vec<str> }
+    Changed { fine: bool }
+}
+
+/// What the search box finds.
+@derive(Copy, Eq)
+pub enum Hit { Program { at: u64 }, Recent { at: u64 }, Web }
+
+pub struct Dock {
+    programs: Vec<Program>, pins: Vec<str>, units: Vec<str>
+    icons: std.Map<str, DockIcon>, kinds: Vec<ui.ImageId>
+    system: System
+    popup: Popup, typed: str, choice: u64, scroll: f32
+    menu_at: u64, menu_x: f32
+    recent: Vec<(std.bytes.Bytes, i64)>
+    w: f32, h: f32
+    look: Look
+    user: str
+    asks: Vec<DockJob>, icon_asks: Vec<DockJob>
+    /// A change is under way; the newest value of a slider waits for its end.
+    changing: bool, next: Option<(u8, u64)>, sliding: bool
+    /// How many jobs are out; while some are, their results are looked for often.
+    out: u64, polling: bool
+    ticks: u64, quit: bool
+}
+
+/// The programs in the bar: the pinned ones, then what else runs. Each with whether it runs.
+fn Dock.shown(d: Dock) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for id in d.pins { for i in 0..d.programs.len() { if d.programs[i].id == id { out.push((i, runs_in(d.programs[i], d.units))) } } }
+    for i in 0..d.programs.len() { if !d.pins.contains(d.programs[i].id) && runs_in(d.programs[i], d.units) { out.push((i, true)) } }
+    let room = whole((d.w - 2.0 * SIDE_CELL - 120.0) / CELL_W)
+    out.truncate(std.num.max(room, 4))
+    out
+}
+
+fn Dock.hits(d: Dock) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let wanted = folded_text(d.typed.trim(), .Search)
+    if wanted.is_empty() { return out }
+    // (names that start so, then those with a word that does, then the rest)
+    for turn in 0..3u64 {
+        for i in 0..d.programs.len() {
+            let p: view Program = d.programs[i]
+            let name = folded_text(p.name, .Search)
+            let rank: u64 = if name.starts_with(wanted) { 0 } else if name.contains(wanted) { 1 } else if folded_text(p.words, .Search).contains(wanted) { 2 } else { 3 }
+            if rank == turn && out.len() < HITS { out.push(.Program { at: i }) }
+        }
+    }
+    let files: u64 = 0
+    for i in 0..d.recent.len() { if files < 4 && folded_text(text_of(leaf_of(d.recent[i].0)), .Search).contains(wanted) {
+        out.push(.Recent { at: i })
+        files += 1
+    } }
+    out.push(.Web)
+    out
+}
+
+fn pins_path() -> str needs { std.sys.Env } { "${config_folder()}/opah/dock" }
+
+fn Dock.keep_pins(d: Dock) needs { std.sys.Env, std.sys.Fs } {
+    let text = ""
+    for p in d.pins { text.push("$p\n") }
+    let _ = try std.sys.Fs.write_atomic(pins_path(), text)
+}
+
+/// Asks for the pictures that are to be seen and were not asked for yet.
+fn Dock.ask_icons(mut d: Dock) {
+    let wanted: Vec<u64> = []
+    for (i, _) in d.shown() { wanted.push(i) }
+    if d.popup == .Start || d.popup == .All || d.popup == .Search { for i in 0..d.programs.len() { wanted.push(i) } }
+    for i in wanted {
+        let id = d.programs[i].id.clone()
+        if d.icons.contains(id) { continue }
+        d.icons.insert(id.clone(), DockIcon.Waits)
+        d.icon_asks.push(.Icon { id, name: d.programs[i].icon.clone() })
+    }
+}
+
+fn dock_field() -> ui.Id { ui.key("root").child("panel").child("card").child("find").child("in").child("typed") }
+
+fn Dock.open(mut d: Dock, popup: Popup, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    let was = d.popup
+    d.popup = popup
+    d.typed = ""
+    d.choice = 0
+    d.scroll = 0.0
+    if popup == .No {
+        if was != .No { sh.place(0.0, d.h - BAR_H, d.w, BAR_H) }
+        return
+    }
+    if was == .No {
+        sh.place(0.0, 0.0, d.w, d.h)
+        d.recent = recent_files()
+    }
+    if popup == .Center { d.asks.push(.System { closely: true }) }
+    if popup == .Start || popup == .Search {
+        sh.take_keys()
+        cmds.focus(dock_field())
+    }
+}
+
+fn Dock.change(mut d: Dock, what: Change) {
+    if d.changing { return }
+    d.changing = true
+    d.asks.push(.Change { what: what.clone() })
+}
+
+fn Dock.run_hit(mut d: Dock, hit: Hit, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    match hit {
+        .Program { at } => d.asks.push(.Run { program: d.programs[at].clone() })
+        .Recent { at } => { let _ = open_apart(text_of(d.recent[at].0)) }
+        .Web => { let _ = open_apart("https://duckduckgo.com/?q=${escape_path(bytes_of(d.typed.trim()))}") }
+    }
+    d.open(.No, mut sh, mut cmds)
+}
+
+/// Opens a file or an address with the program the desktop has for it.
+fn open_apart(what: str) -> bool needs { std.sys.Process } { start_apart([if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "explorer.exe" } else { "xdg-open" }, what.clone()]) }
+
+fn Dock.act(mut d: Dock, move msg: Msg, mut sh: ui.Window, mut cmds: ui.Cmds<Msg>) needs { ActNeeds } {
+    match msg {
+        .Watch => cmds.after(std.time.millis(300), .Tick)
+        .Tick => {
+            // (what runs is looked at often, the system less so)
+            if !(std.os.target() is .Windows) {
+                if d.ticks % 2 == 0 { d.asks.push(.Units) }
+                if !d.sliding && (d.popup == .Center || d.ticks % 5 == 0) { d.asks.push(.System { closely: d.popup == .Center }) }
+            }
+            d.ticks += 1
+            cmds.after(std.time.millis(if d.popup == .Center { 1000 } else { 2000 }), .Tick)
+        }
+        .Type { text } => {
+            d.typed = text.clone()
+            d.choice = 0
+        }
+        .Point { at } => d.choice = std.num.min(at, std.num.max(d.hits().len(), 1) - 1)
+        .Choose { at } => {
+            let hits = d.hits()
+            if at < hits.len() { d.run_hit(hits[at], mut sh, mut cmds) }
+        }
+        .Yes => {
+            let hits = d.hits()
+            if d.choice < hits.len() { d.run_hit(hits[d.choice], mut sh, mut cmds) }
+        }
+        .Do { act: .Escape } => d.open(.No, mut sh, mut cmds)
+        .Dock { what } => match what {
+            .Open { popup } => d.open(if popup == d.popup { .No } else { popup }, mut sh, mut cmds)
+            .Close => d.open(.No, mut sh, mut cmds)
+            .Run { at } => {
+                d.asks.push(.Run { program: d.programs[at].clone() })
+                d.open(.No, mut sh, mut cmds)
+            }
+            .Recent { at } => d.run_hit(.Recent { at }, mut sh, mut cmds)
+            .Place { path } => {
+                let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+                if me != "" { let _ = start_apart([me, path.clone()]) }
+                d.open(.No, mut sh, mut cmds)
+            }
+            .Change { what } => {
+                let leaves = what is .Lock || what is .Sleep || what is .Leave || what is .Restart || what is .Off
+                d.change(what)
+                if leaves { d.open(.No, mut sh, mut cmds) }
+            }
+            .Slide { which, part, ends } => {
+                let to = whole(std.f32.clamp(part, 0.0, 1.0) * 100.0 + 0.5)
+                d.sliding = !ends
+                if which == 0 { d.system.volume = to.to_i64() } else { d.system.light = to.to_i64() }
+                if d.changing { d.next = .Some((which, to)) } else { d.change(if which == 0 { Change.Volume { to } } else { Change.Light { to } }) }
+            }
+            .Menu { at, x } => {
+                if d.popup == .No { d.open(.Menu, mut sh, mut cmds) }
+                d.popup = .Menu
+                d.menu_at = at
+                d.menu_x = x
+            }
+            .Pin { at } => {
+                let id = d.programs[at].id.clone()
+                if d.pins.contains(id) { d.pins.retain({ p => p != id }) } else { d.pins.push(id) }
+                d.keep_pins()
+                if d.popup == .Menu { d.open(.No, mut sh, mut cmds) }
+            }
+            .Poll => {}
+            .Scroll { to } => d.scroll = to
+            .Web => d.run_hit(.Web, mut sh, mut cmds)
+            .Quit => cmds.quit()
+        }
+        _ => {}
+    }
+}
+
+fn Dock.take(mut d: Dock, move done: DockDone, mut sh: ui.Window) needs { ActNeeds } {
+    match done {
+        .Programs { list, liked } => {
+            d.programs = list
+            if d.pins.is_empty() { d.pins = liked }
+        }
+        .Icon { id, picture } => d.icons.insert(id, if picture is .Some(b) { DockIcon.Ready { id: sh.upload_image(b.rgba.view_of(), b.w, b.h), w: b.w.to_f32(), h: b.h.to_f32() } } else { DockIcon.None })
+        .System { now } => if !d.sliding && !d.changing { d.system = now }
+        .Units { list } => d.units = list
+        .Changed { fine: _ } => {
+            d.changing = false
+            if d.next is .Some((which, to)) {
+                d.next = .None
+                d.change(if which == 0 { Change.Volume { to } } else { Change.Light { to } })
+            } else { d.asks.push(.System { closely: d.popup == .Center }) }
+        }
+    }
+}
+
+bundle DockWork = { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.tasks.Tasks, FilesSys, Given }
+
+fn dock_worker(cache: str, jobs: std.sync.Channel<DockJob>, results: std.sync.Channel<DockDone>) needs { DockWork } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let done: DockDone = match job {
+            .Programs { language } => .Programs { list: programs(language), liked: liked_programs() }
+            .Icon { id, name } => .Icon { id: id.clone(), picture: if icon_file(name) is .Some(f) { program_picture(f, cache) } else { Option<Bitmap>.None } }
+            .System { closely } => .System { now: System.now(closely) }
+            .Units => .Units { list: running_units() }
+            .Change { what } => .Changed { fine: what.apply() }
+            .Run { program } => {
+                let _ = start_program(program)
+                .Units { list: running_units() }
+            }
+        }
+        let _ = results.try_send(move done)
+    }
+}
+
+fn program_picture(file: str, cache: str) -> Option<Bitmap> needs { MediaNeeds } {
+    let path = bytes_of(file)
+    if file.ends_with(".icns") {
+        // (macOS turns its own kind of icon into a picture we can read)
+        let to = "$cache/icon-${folder_mark(path)}.png"
+        if look_at(bytes_of(to)) is .None && run_quietly("sips", ["-s", "format", "png", "-Z", "128", file.clone(), "--out", to.clone()], 10) != "" { return .None }
+        return picture_in(bytes_of(to), 96, 1)
+    }
+    if file.ends_with(".svg") { return thumb_of(path, cache) }
+    picture_in(path, 96, 1)
+}
+
+/// What GNOME keeps in its own dock, to start with.
+fn liked_programs() -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    if std.os.target() is .Linux {
+        for part in asked("gsettings", ["get", "org.gnome.shell", "favorite-apps"]).split("'") { if part.ends_with(".desktop") { out.push(part[0..part.len() - 8].clone()) } }
+    }
+    if std.os.target() is .MacOs { for n in ["Safari", "Mail", "Calendar", "Notes", "Music", "Terminal", "System Settings"] { out.push(n.clone()) } }
+    out
+}
+
+/// The name of the user as others read it.
+fn user_name() -> str needs { std.sys.Env, std.sys.Fs } {
+    let user = std.sys.Env.var("USER") ?? std.sys.Env.var("USERNAME") ?? ""
+    for line in (std.sys.Fs.read_text("/etc/passwd") ?? "").lines() {
+        if !line.starts_with("$user:") { continue }
+        let k: u64 = 0
+        for part in line.split(":") {
+            if k == 4 && first_part(part, ",") != "" { return first_part(part, ",") }
+            k += 1
+        }
+    }
+    user
+}
+
+/// Shows the dock until it is closed. 0, or 1 when there is no place for it.
+pub fn run_dock() -> u8 needs { ActNeeds, Given, std.sys.Random, std.sys.Stdio } {
+    let s = Settings.load()
+    let language = if s.language == "" { system_language() } else { s.language.clone() }
+    Words.speak(language)
+    let jobs: std.sync.Channel<DockJob> = std.sync.Channel.unbounded()
+    defer (move jobs).release()
+    let icons: std.sync.Channel<DockJob> = std.sync.Channel.unbounded()
+    defer (move icons).release()
+    let results: std.sync.Channel<DockDone> = std.sync.Channel.unbounded()
+    defer (move results).release()
+    let cache = thumb_folder()
+    let code: u8 = 0
+    scope {
+        let a = fork { dock_worker(cache, jobs, results) }
+        let b = fork { dock_worker(cache, icons, results) }
+        code = show_dock(s, language, jobs, icons, results)
+        jobs.close()
+        icons.close()
+        a.join_ok()
+        b.join_ok()
+    }
+    code
+}
+
+fn show_dock(s: Settings, language: str, jobs: std.sync.Channel<DockJob>, icons: std.sync.Channel<DockJob>, results: std.sync.Channel<DockDone>) -> u8 needs { ActNeeds, Given, std.sys.Random, std.sys.Stdio } {
+    let desktop = desktop_look()
+    let theme = if s.theme == 0 { desktop.0 } else { s.theme.to_u8() }
+    let look = look_of(theme, if s.accent == 0 { desktop.1 } else { s.accent })
+    let sh = ui.Window.open(800.0, BAR_H, "Opah dock", if look.dark { .Dark } else { .Light }, ui.SurfaceMode.FloatingPanel { start_hidden: true })
+    defer sh.close()
+    let room = if sh.is_open() { sh.screen() } else { Option<(f32, f32)>.None }
+    let Some((w, h)) = room else {
+        std.sys.Stdio.eprintln("opah: no place for a dock (on Linux it needs X11, or Xwayland on Wayland)")
+        return 1
+    }
+    let pins: Vec<str> = []
+    for line in (std.sys.Fs.read_text(pins_path()) ?? "").lines() { if line.trim() != "" { pins.push(line.trim().clone()) } }
+    let d = Dock {
+        programs: [], pins, units: [], icons: std.Map.new(), kinds: [], system: System.none(), popup: .No, typed: "", choice: 0, scroll: 0.0, menu_at: 0, menu_x: 0.0, recent: [], w, h, look, user: user_name()
+        asks: [.Programs { language: language.clone() }, .Units, .System { closely: false }], icon_asks: [], changing: false, next: .None, sliding: false, out: 3, polling: false, ticks: 1, quit: false
+    }
+    for i in ICONS { d.kinds.push(sh.upload_image(icon_pixels(i).view_of(), ICON_PIXELS, ICON_PIXELS)) }
+    for j in move d.asks { let _ = jobs.try_send(move j) }
+    d.asks = []
+    sh.be_dock(0.0, h - BAR_H, w, BAR_H, BAR_H)
+    sh.set_visible(true)
+    let scene = ui.Scene.open<Msg>(4096, w, BAR_H)
+    sh.run_host(mut scene, mut d, .Watch, |mut d, mut v| draw_dock(d, mut v)) { mut sh, mut d, move msg, mut cmds =>
+        while results.try_recv() is .Ok(done) {
+            d.out -= 1
+            d.take(move done, mut sh)
+        }
+        if msg is .Dock { what: .Poll } { d.polling = false }
+        d.act(move msg, mut sh, mut cmds)
+        d.ask_icons()
+        let asks = move d.asks
+        d.asks = []
+        d.out += asks.len()
+        for j in move asks { let _ = jobs.try_send(move j) }
+        let more = move d.icon_asks
+        d.icon_asks = []
+        d.out += more.len()
+        for j in move more { let _ = icons.try_send(move j) }
+        if d.out > 0 && !d.polling {
+            d.polling = true
+            cmds.after(std.time.millis(30), .Dock { what: .Poll })
+        }
+    }
+    0
+}

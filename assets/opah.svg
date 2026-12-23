@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Opah">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#33506f"/>
+      <stop offset=".42" stop-color="#6f8fa8"/>
+      <stop offset=".68" stop-color="#d79a93"/>
+      <stop offset="1" stop-color="#e8705c"/>
+    </linearGradient>
+    <linearGradient id="fin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff6b52"/>
+      <stop offset="1" stop-color="#d9342b"/>
+    </linearGradient>
+    <clipPath id="in"><path d="M18 134C26 88 66 54 116 54c46 0 80 30 98 74-18 50-54 80-100 80-50 0-86-30-96-74Z"/></clipPath>
+  </defs>
+  <!-- fins -->
+  <g fill="url(#fin)">
+    <path d="M196 128c12-6 22-24 27-48 1-6 9-6 11 0 5 16 5 32-2 48 7 16 7 34 2 50-2 6-10 6-11 0-5-24-15-43-27-50Z"/>
+    <path d="M92 64c4-20 12-36 26-46 5-3 11 0 10 6-2 14 2 23 14 29 18 8 36 18 50 36l-10 14Z"/>
+    <path d="M108 198c0 16 6 30 18 40 5 4 11 1 10-5-2-13 3-21 15-27 14-7 26-16 34-28l-10-14Z"/>
+  </g>
+  <!-- body -->
+  <path d="M18 134C26 88 66 54 116 54c46 0 80 30 98 74-18 50-54 80-100 80-50 0-86-30-96-74Z" fill="url(#body)"/>
+  <g clip-path="url(#in)">
+    <path d="M6 40h78c-14 28-20 60-20 92s8 66 24 92H6Z" fill="#fff" opacity=".10"/>
+    <g fill="#fff" opacity=".9">
+      <circle cx="112" cy="78" r="5"/><circle cx="142" cy="82" r="5"/><circle cx="168" cy="98" r="4.5"/>
+      <circle cx="98" cy="102" r="4.5"/><circle cx="188" cy="122" r="4"/><circle cx="172" cy="146" r="4.5"/>
+      <circle cx="152" cy="168" r="5"/><circle cx="124" cy="186" r="5"/><circle cx="96" cy="170" r="4.5"/>
+    </g>
+  </g>
+  <!-- the fin it flies with -->
+  <path d="M94 140c10-24 34-38 66-38 8 0 11 8 5 13-8 7-12 13-16 22-7 15-24 23-44 20-10-2-14-9-11-17Z" fill="url(#fin)"/>
+  <path d="M106 142c10-14 24-22 42-26M112 150c12-3 22-9 32-18" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="3" stroke-linecap="round"/>
+  <!-- face -->
+  <circle cx="58" cy="120" r="15" fill="#ffc94d"/>
+  <circle cx="57" cy="120" r="9.5" fill="#1c2733"/>
+  <circle cx="53.5" cy="116" r="3.2" fill="#fff"/>
+  <path clip-path="url(#in)" d="M16 144c8 6 18 7 27 2" fill="none" stroke="#1c2733" stroke-opacity=".65" stroke-width="4" stroke-linecap="round"/>
+</svg>

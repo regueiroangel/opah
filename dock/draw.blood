@@ -1,0 +1,429 @@
+/// How the dock looks.
+namespace opah
+
+fn draw_dock(d: Dock, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let l = d.look
+    let open = d.popup != .No
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { color: .Some(l.text) }) }) { mut v =>
+        if open {
+            v.key(.Escape, ui.Mods {}, .Do { act: .Escape })
+            // (a press beside the panel closes it)
+            v.col("veil", ui.Box.fill()) { mut v => v.spacer("all", .Fill, .Fill) }
+            v.on_input { move e => match e.kind { .Down { .. } => .Send(.Dock { what: .Close }), _ => .Pass } }
+            match d.popup {
+                .Start | .All | .Power => panel_at(mut v, .Start, 8.0) { mut v => draw_start(d, l, mut v) }
+                .Center => panel_at(mut v, .End, 8.0) { mut v => draw_center(d, l, mut v) }
+                .Search => v.col("panel", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: insets(0.0, d.h * 0.2, 0.0, 0.0) }) { mut v => draw_search(d, l, mut v) }
+                .Menu => panel_at(mut v, .Start, std.num.min(std.num.max(d.menu_x - 95.0, 8.0), d.w - 198.0)) { mut v => draw_dock_menu(d, l, mut v) }
+                .No => {}
+            }
+        }
+        v.col("low", ui.Box.fill()) { mut v =>
+            v.spacer("above", .Fill, .Fill)
+            draw_bar(d, l, mut v)
+        }
+    }
+}
+
+/// A panel that stands on the bar, `side` points from the edge.
+@inline
+fn panel_at(mut v: ui.View<Msg>, side: ui.Justify, off: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.row("panel", ui.Box { w: .Fill, h: .Fill, align: .End, justify: side, pad: if side == .End { insets(0.0, 0.0, off, BAR_H + 6.0) } else { insets(off, 0.0, 0.0, BAR_H + 6.0) } }) { mut v => body(mut v) }
+}
+
+fn glass(mut v: ui.View<Msg>, l: Look, radius: f32, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style { radius, bg: .Some(l.content.with_alpha(0.93)), border_w: 1.0, border: .Some(l.border), pad, clip_children: true })
+}
+
+fn island(mut v: ui.View<Msg>, l: Look) -> ui.StyleId { glass(mut v, l, 13.0, ui.Insets.xy(5.0, 0.0)) }
+
+fn draw_bar(d: Dock, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), pad: insets(8.0, 4.0, 8.0, 6.0), align: .Center }) { mut v =>
+        v.row("left", ui.Box { w: .Fixed(SIDE_CELL), h: .Fill, justify: .Start }) { mut v =>
+            v.row("isle", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0, style: island(mut v, l) }) { mut v =>
+                dock_button(mut v, l, "start", tr("Start"), 42.0, d.popup == .Start || d.popup == .All || d.popup == .Power, .Dock { what: .Open { popup: .Start } }) { mut v => line_icon(mut v, "sign", .LayoutGrid, 21.0, l.accent) }
+                let field = v.style(ui.Style { radius: 9.0, bg: .Some(l.hover), hover_bg: .Some(l.press), pressed_bg: .Some(l.pick) })
+                v.stack("search", ui.Box { w: .Fixed(176.0), h: .Fixed(36.0) }) { mut v =>
+                    v.button_box("hit", "", .Fill, .Fill, field, .Dock { what: .Open { popup: .Search } })
+                    v.describe(0, tr("Search"))
+                    v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+                        line_icon(mut v, "sign", .Search, 15.0, l.dim)
+                        v.text("word", tr("Search"), words(mut v, 13.0, ui.FACE_REGULAR, l.dim))
+                    }
+                }
+                v.spacer("end", .Fixed(1.0), .Fill)
+            }
+        }
+        v.row("middle", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            let shown = d.shown()
+            v.row("isle", ui.Box { w: .Hug, h: .Fill, align: .Center, style: island(mut v, l) }) { mut v =>
+                for (i, runs) in shown {
+                    let p: view Program = d.programs[i]
+                    let style = press_style(mut v, l, false, 9.0)
+                    v.stack(p.id, ui.Box { w: .Fixed(CELL_W), h: .Fixed(46.0) }) { mut v =>
+                        v.button_box("hit", "", .Fill, .Fill, style, .Dock { what: .Run { at: i } })
+                        v.describe(0, p.name)
+                        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 3.0, pad: insets(0.0, 3.0, 0.0, 0.0) }) { mut v =>
+                            draw_program(d, l, p, 30.0, mut v)
+                            v.rect("dot", ui.Box { w: .Fixed(if runs { 14.0 } else { 3.0 }), h: .Fixed(3.0), style: v.style(ui.Style { radius: 1.5, bg: .Some(if runs { l.accent } else { ui.Color.clear() }) }) })
+                        }
+                    }
+                    v.on_input { move e => match e.kind { .Down { button: .Right, .. } => .Send(.Dock { what: .Menu { at: i, x: e.rect.x + e.rect.w / 2.0 } }), _ => .Pass } }
+                }
+                if !shown.is_empty() { bar_line(mut v, l, "line") }
+                for (key, tip, icon, path) in [("files", "Files", Icon.Folder, "home:"), ("bin", "Trash", Icon.Trash, "trash:")] {
+                    dock_button(mut v, l, key, tr(tip), CELL_W, false, .Dock { what: .Place { path: path.clone() } }) { mut v =>
+                        if d.kinds.len() > icon.place() { v.image("icon", ui.Size { w: 30.0, h: 30.0 }, d.kinds[icon.place()]) }
+                    }
+                }
+            }
+        }
+        v.row("right", ui.Box { w: .Fixed(SIDE_CELL), h: .Fill, justify: .End }) { mut v =>
+            let s: view System = d.system
+            v.row("isle", ui.Box { w: .Hug, h: .Fill, align: .Center, style: island(mut v, l) }) { mut v =>
+                let style = press_style(mut v, l, d.popup == .Center, 9.0)
+                v.stack("state", ui.Box { w: .Hug, h: .Fixed(42.0) }) { mut v =>
+                    v.button_box("hit", "", .Fill, .Fill, style, .Dock { what: .Open { popup: .Center } })
+                    v.describe(0, tr("Control center"))
+                    v.row("in", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        if !(std.os.target() is .Windows) { line_icon(mut v, "net", if s.net == "wifi" { .Wifi } else if s.net == "ethernet" { .EthernetPort } else { .WifiOff }, 16.0, if s.net == "" { l.faint } else { l.text }) }
+                        if s.volume >= 0 { line_icon(mut v, "sound", if s.muted || s.volume == 0 { .VolumeX } else { .Volume }, 16.0, l.text) }
+                        if s.battery >= 0 {
+                            v.row("power", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                                line_icon(mut v, "sign", if s.charging { .BatteryCharging } else { .Battery }, 17.0, if s.battery < 15 && !s.charging { l.bad } else { l.text })
+                                v.text("part", "${s.battery}%", words(mut v, 12.0, ui.FACE_REGULAR, l.text))
+                            }
+                        }
+                        let now = std.time.wall_ns() / 1000000
+                        v.col("time", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 2.0 }) { mut v =>
+                            v.text("hour", local_text(now, "%H:%M"), words(mut v, 12.5, ui.FACE_MEDIUM, l.text))
+                            v.text("day", local_text(now, "%d.%m.%Y"), words(mut v, 11.0, ui.FACE_REGULAR, l.dim))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline
+fn dock_button(mut v: ui.View<Msg>, l: Look, key: str, tip: str, w: f32, on: bool, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let style = press_style(mut v, l, on, 9.0)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(42.0) }) { mut v =>
+        v.button_box("hit", "", .Fill, .Fill, style, move msg)
+        v.describe(0, tip)
+        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => body(mut v) }
+    }
+}
+
+/// The picture of a program, or its first letter until (or if never) there is one.
+fn draw_program(d: Dock, l: Look, p: Program, size: f32, mut v: ui.View<Msg>) {
+    if d.icons.get_view(p.id) is .Some(icon) { if icon is .Ready { id, w, h } {
+        let k = std.num.min(size / w, size / h)
+        v.col("icon", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => v.image("picture", ui.Size { w: w * k, h: h * k }, id) }
+        return
+    } }
+    let ground = v.style(ui.Style { radius: size * 0.24, bg: .Some(l.pick), color: .Some(l.accent), font: ui.Font.sized(size * 0.5, ui.FACE_MEDIUM) })
+    let first = ""
+    for c in p.name.chars() { if first == "" { first.push_char(c) } }
+    v.col("icon", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: ground }) { mut v => v.text("letter", first.upper(), words(mut v, size * 0.5, ui.FACE_MEDIUM, l.accent)) }
+}
+
+fn head_text(mut v: ui.View<Msg>, l: Look, key: str, text: str) { v.text(key, text, words(mut v, 12.5, ui.FACE_MEDIUM, l.text)) }
+
+fn draw_start(d: Dock, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    // (as high as what it holds; a list that is typed in or scrolled keeps one height)
+    let pins: u64 = 0
+    for p in d.programs { if d.pins.contains(p.id) { pins += 1 } }
+    let pin_rows = std.num.min((std.num.min(pins, 18) + 5) / 6, 3)
+    let files = std.num.min((d.recent.len() + 1) / 2, 3)
+    let needs = if d.popup == .Power { 324.0f32 } else if d.popup == .Start && d.typed.trim() == "" { 166.0 + std.num.max(pin_rows, 1).to_f32() * 82.0 + (if files > 0 { 36.0 + files.to_f32() * 50.0 } else { 0.0 }) } else { 600.0 }
+    let h = std.num.min(d.h - BAR_H - 50.0, needs)
+    let inner = START_W - 40.0
+    v.col("card", ui.Box { w: .Fixed(START_W), h: .Fixed(h), style: panel_style(mut v, l) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(58.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            let round = v.style(ui.Style { radius: 15.0, bg: .Some(l.accent) })
+            let first = ""
+            for c in d.user.chars() { if first == "" { first.push_char(c) } }
+            v.col("face", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: round }) { mut v => v.text("letter", first.upper(), words(mut v, 14.0, ui.FACE_MEDIUM, l.on_accent)) }
+            v.text_box("name", d.user, .Fill, .Hug, words(mut v, 13.5, ui.FACE_MEDIUM, l.text))
+            dock_button(mut v, l, "set", tr("Settings"), 36.0, false, .Dock { what: .Place { path: "settings:" } }) { mut v => line_icon(mut v, "sign", .Settings, 17.0, l.text) }
+            dock_button(mut v, l, "power", tr("Power"), 36.0, d.popup == .Power, .Dock { what: .Open { popup: if d.popup == .Power { .Start } else { .Power } } }) { mut v => line_icon(mut v, "sign", .Power, 17.0, l.text) }
+        }
+        thin_line(mut v, l, "l1")
+        v.spacer("gap0", .Fill, .Fixed(12.0))
+        find_field(d, l, mut v, 36.0, 20.0)
+        if d.popup == .Power {
+            for (key, tip, icon, what) in [("lock", "Lock", Line.Lock, Change.Lock), ("sleep", "Sleep", Line.Moon, Change.Sleep), ("leave", "Sign out", Line.LogOut, Change.Leave), ("again", "Restart", Line.RotateCcw, Change.Restart), ("off", "Shut down", Line.Power, Change.Off)] {
+                panel_row(mut v, l, key, tr(tip), icon, inner + 20.0, .Dock { what: .Change { what: what.clone() } })
+            }
+            return
+        }
+        if d.typed.trim() != "" {
+            draw_hits(d, l, inner + 20.0, mut v)
+            return
+        }
+        let all = d.popup == .All
+        v.row("t1", ui.Box { h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            head_text(mut v, l, "word", tr(if all { "All apps" } else { "Pinned" }))
+            v.spacer("rest", .Fill, .Fill)
+            let style = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), color: .Some(l.text), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(8.0, 4.0) })
+            v.button_box("all", if all { "‹ ${tr("Back")}" } else { "${tr("All")} ›" }, .Hug, .Fixed(26.0), style, .Dock { what: .Open { popup: if all { .Start } else { .All } } })
+        }
+        let list: Vec<u64> = []
+        if all { for i in 0..d.programs.len() { list.push(i) } } else { for id in d.pins { for i in 0..d.programs.len() { if d.programs[i].id == id && list.len() < 18 { list.push(i) } } } }
+        let columns: u64 = 6
+        let cell = inner / columns.to_f32()
+        let rows = (list.len() + columns - 1) / columns
+        let high: f32 = 82.0
+        let room = if all { h - 58.0 - 12.0 - 38.0 - 34.0 - 14.0 } else { std.num.min(rows, 3).to_f32() * high }
+        let most = std.num.max(rows.to_f32() * high - room, 0.0)
+        let from = whole(std.num.min(d.scroll, most) / high + 0.5)
+        v.col("grid", ui.Box { h: .Fixed(room), pad: ui.Insets.xy(20.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            for r in from..std.num.min(from + whole(room / high) + 1, rows) {
+                v.row_ix(r, ui.Box { h: .Fixed(high) }) { mut v => for i in r * columns..std.num.min((r + 1) * columns, list.len()) {
+                    let p: view Program = d.programs[list[i]]
+                    let at = list[i]
+                    let style = press_style(mut v, l, false, 8.0)
+                    v.stack(p.id, ui.Box { w: .Fixed(cell), h: .Fixed(high - 4.0) }) { mut v =>
+                        v.button_box("hit", "", .Fill, .Fill, style, .Dock { what: .Run { at } })
+                        v.describe(0, p.name)
+                        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: insets(2.0, 9.0, 2.0, 0.0) }) { mut v =>
+                            draw_program(d, l, p, 34.0, mut v)
+                            v.text("name", cut_to(mut v, p.name, 11.5, ui.FACE_REGULAR, cell - 6.0), words(mut v, 11.5, ui.FACE_REGULAR, l.text))
+                        }
+                    }
+                    v.on_input { move e => match e.kind { .Down { button: .Right, .. } => .Send(.Dock { what: .Pin { at } }), _ => .Pass } }
+                } }
+            }
+            if list.is_empty() { v.text("none", tr("Right-click an app to pin it"), words(mut v, 12.0, ui.FACE_REGULAR, l.dim)) }
+        }
+        let now = std.num.min(d.scroll, most)
+        v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Dock { what: .Scroll { to: std.num.min(std.num.max(now + dy, 0.0), most) } }), _ => .Pass } }
+        if !all && !d.recent.is_empty() {
+            v.row("t2", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v => head_text(mut v, l, "word", tr("Recommended")) }
+            v.col("files", ui.Box { h: .Hug, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                for r in 0..3u64 { if r * 2 < d.recent.len() { v.row_ix(r, ui.Box { h: .Fixed(50.0) }) { mut v => for i in r * 2..std.num.min(r * 2 + 2, d.recent.len()) {
+                    let (path, ms) = d.recent[i]
+                    let style = press_style(mut v, l, false, 8.0)
+                    let w = (START_W - 28.0) / 2.0
+                    v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(48.0) }) { mut v =>
+                        v.button_box("hit", "", .Fill, .Fill, style, .Dock { what: .Recent { at: i } })
+                        v.describe(0, text_of(leaf_of(path)))
+                        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 11.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            if !d.kinds.is_empty() { v.image("icon", ui.Size { w: 26.0, h: 26.0 }, d.kinds[icon_of(Entry.named(), bytes_of(ext_of(path))).place()]) }
+                            v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("name", cut_to(mut v, text_of(leaf_of(path)), 12.0, ui.FACE_REGULAR, w - 58.0), words(mut v, 12.0, ui.FACE_REGULAR, l.text))
+                                v.text("when", age_text(ms), words(mut v, 11.0, ui.FACE_REGULAR, l.dim))
+                            }
+                        }
+                    }
+                } } } }
+            }
+        }
+    }
+}
+
+fn panel_style(mut v: ui.View<Msg>, l: Look) -> ui.StyleId {
+    v.style(ui.Style { radius: 13.0, bg: .Some(l.content.with_alpha(0.97)), border_w: 1.0, border: .Some(l.border), clip_children: true, shadow_blur: 30.0, shadow_dy: 8.0, shadow_alpha: 0.4, fade_enter: true, enter_dy: 10.0 })
+}
+
+/// A row of a panel: an icon and words.
+fn panel_row(mut v: ui.View<Msg>, l: Look, key: str, label: str, icon: Line, w: f32, move msg: Msg) {
+    let style = press_style(mut v, l, false, 8.0)
+    v.row(key, ui.Box { h: .Fixed(40.0), justify: .Center }) { mut v => v.stack("cell", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.button_box("hit", "", .Fill, .Fill, style, move msg)
+        v.describe(0, label)
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 13.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            line_icon(mut v, "sign", icon, 17.0, l.dim)
+            v.text("label", label, words(mut v, 13.0, ui.FACE_REGULAR, l.text))
+        }
+    } }
+}
+
+/// How long ago, in few words.
+fn age_text(ms: i64) -> str needs { DrawNeeds } {
+    let minutes = std.num.max(std.time.wall_ns() / 1000000 - ms, 0) / 60000
+    if minutes < 1 { tr("Just now") } else if minutes < 60 { tr_with("{} min ago", "$minutes") } else if minutes < 1440 { tr_with("{} h ago", "${minutes / 60}") } else { tr_with("{} d ago", "${minutes / 1440}") }
+}
+
+/// The place to type in, with its magnifier; `side` keeps it off the edges of the panel.
+fn find_field(d: Dock, l: Look, mut v: ui.View<Msg>, h: f32, side: f32) needs { Words } {
+    let plain = side == 0.0
+    let ground = v.style(ui.Style { radius: if plain { 0.0 } else { 9.0 }, bg: .Some(if plain { ui.Color.clear() } else { l.hover }) })
+    let style = v.style(ui.Style { radius: 0.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), color: .Some(if d.typed == "" { l.faint } else { l.text }), caret_ink: .Some(l.accent), font: ui.Font.sized(if plain { 15.0 } else { 13.0 }, ui.FACE_REGULAR), pad: ui.Insets.xy(2.0, 6.0) })
+    v.row("find", ui.Box { h: .Hug, pad: ui.Insets.xy(side, 0.0) }) { mut v => v.row("in", ui.Box { w: .Fill, h: .Fixed(h), align: .Center, gap: 11.0, pad: ui.Insets.xy(if plain { 17.0 } else { 12.0 }, 0.0), style: ground }) { mut v =>
+        line_icon(mut v, "sign", .Search, if plain { 19.0 } else { 15.0 }, l.dim)
+        v.field("typed", tr("Search apps, files and the web"), d.typed, ui.FieldSpec { h: .Fixed(if plain { 34.0 } else { 30.0 }), style }, |move s| Msg.Type { text: s })
+        v.on_key(.Enter, ui.Mods {}, .Yes)
+        v.on_key(.Down, ui.Mods {}, .Point { at: d.choice + 1 })
+        v.on_key(.Up, ui.Mods {}, .Point { at: std.num.max(d.choice, 1) - 1 })
+    } }
+}
+
+fn draw_search(d: Dock, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    v.col("card", ui.Box { w: .Fixed(580.0), h: .Hug, style: panel_style(mut v, l) }) { mut v =>
+        find_field(d, l, mut v, 54.0, 0.0)
+        thin_line(mut v, l, "l1")
+        if d.typed.trim() != "" { draw_hits(d, l, 564.0, mut v) }
+        thin_line(mut v, l, "l2")
+        v.row("keys", ui.Box { h: .Fixed(32.0), align: .Center, gap: 18.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.text("a", "Enter: ${tr("Open")}", words(mut v, 11.0, ui.FACE_REGULAR, l.faint))
+            v.text("b", "Esc: ${tr("Close")}", words(mut v, 11.0, ui.FACE_REGULAR, l.faint))
+        }
+    }
+}
+
+fn draw_hits(d: Dock, l: Look, w: f32, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let hits = d.hits()
+    let group = ""
+    v.col("hits", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 8.0) }) { mut v => for i in 0..hits.len() {
+        let of = match hits[i] { .Program { .. } => "Apps", .Recent { .. } => "Files", .Web => "Web" }
+        if of != group {
+            group = of.clone()
+            v.row(of, ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("word", tr(of), words(mut v, 11.5, ui.FACE_REGULAR, l.dim)) }
+        }
+        let on = i == d.choice
+        let style = v.style(ui.Style { radius: 7.0, bg: .Some(if on { l.press } else { ui.Color.clear() }), hover_bg: .Some(l.hover), pressed_bg: .Some(l.press) })
+        v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(40.0) }) { mut v =>
+            v.button_box("hit", "", .Fill, .Fill, style, .Choose { at: i })
+            v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 12.0, pad: insets(0.0, 0.0, 12.0, 0.0) }) { mut v =>
+                v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(22.0), style: v.style(ui.Style { radius: 1.5, bg: .Some(if on { l.accent } else { ui.Color.clear() }) }) })
+                match hits[i] {
+                    .Program { at } => {
+                        draw_program(d, l, d.programs[at], 24.0, mut v)
+                        v.text("name", d.programs[at].name, words(mut v, 13.5, ui.FACE_REGULAR, l.text))
+                        let room = w - 140.0 - v.measure_text(d.programs[at].name, ui.Font.sized(13.5, ui.FACE_REGULAR))
+                        v.text_box("about", cut_to(mut v, d.programs[at].about, 11.5, ui.FACE_REGULAR, std.num.max(room, 30.0)), .Fill, .Hug, words(mut v, 11.5, ui.FACE_REGULAR, l.faint))
+                    }
+                    .Recent { at } => {
+                        let (path, _) = d.recent[at]
+                        if !d.kinds.is_empty() { v.image("icon", ui.Size { w: 22.0, h: 22.0 }, d.kinds[icon_of(Entry.named(), bytes_of(ext_of(path))).place()]) }
+                        v.text_box("name", cut_to(mut v, text_of(leaf_of(path)), 13.5, ui.FACE_REGULAR, w - 90.0), .Fill, .Hug, words(mut v, 13.5, ui.FACE_REGULAR, l.text))
+                    }
+                    .Web => {
+                        line_icon(mut v, "sign", .Search, 18.0, l.dim)
+                        v.text_box("name", cut_to(mut v, "“${d.typed.trim()}” · ${tr("Search the web")}", 13.5, ui.FACE_REGULAR, w - 90.0), .Fill, .Hug, words(mut v, 13.5, ui.FACE_REGULAR, l.text))
+                    }
+                }
+                if on { v.text("key", "Enter", words(mut v, 11.0, ui.FACE_REGULAR, l.faint)) }
+            }
+        }
+    } }
+}
+
+fn draw_dock_menu(d: Dock, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    if d.menu_at >= d.programs.len() { return }
+    let p: view Program = d.programs[d.menu_at]
+    let at = d.menu_at
+    v.col("card", ui.Box { w: .Fixed(210.0), h: .Hug, pad: ui.Insets.xy(0.0, 6.0), style: panel_style(mut v, l) }) { mut v =>
+        panel_row(mut v, l, "open", ui.tokens.fit(p.name, 20, .Right), .ExternalLink, 198.0, .Dock { what: .Run { at } })
+        panel_row(mut v, l, "pin", tr(if d.pins.contains(p.id) { "Unpin" } else { "Pin" }), .Pin, 198.0, .Dock { what: .Pin { at } })
+        thin_line(mut v, l, "line")
+        panel_row(mut v, l, "quit", tr("Close the dock"), .X, 198.0, .Dock { what: .Quit })
+    }
+}
+
+/// A card of the control center.
+@inline
+fn center_card(mut v: ui.View<Msg>, l: Look, key: str, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), justify: .Center, pad: ui.Insets.xy(11.0, 0.0), style: v.style(ui.Style { radius: 10.0, bg: .Some(l.hover), border_w: 1.0, border: .Some(l.border) }) }) { mut v => body(mut v) }
+}
+
+/// A round button that is on or off.
+fn round_switch(mut v: ui.View<Msg>, l: Look, key: str, tip: str, icon: Line, size: f32, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style { radius: size / 2.0, bg: .Some(if on { l.accent } else { l.press }), hover_bg: .Some(if on { l.accent.with_alpha(0.85) } else { l.pick_idle }) })
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.button_box("hit", "", .Fill, .Fill, style, move msg)
+        v.describe(0, tip)
+        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", icon, size * 0.48, if on { l.on_accent } else { l.text }) }
+    }
+}
+
+fn toggle_card(mut v: ui.View<Msg>, l: Look, key: str, w: f32, icon: Line, name: str, state: str, on: bool, move msg: Msg) needs { Words } {
+    center_card(mut v, l, key, w, 60.0) { mut v => v.row("in", ui.Box { h: .Hug, align: .Center, gap: 11.0 }) { mut v =>
+        round_switch(mut v, l, "switch", name, icon, 38.0, on, move msg)
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("name", name, words(mut v, 13.0, ui.FACE_MEDIUM, l.text))
+            v.text("state", cut_to(mut v, state, 11.5, ui.FACE_REGULAR, w - 78.0), words(mut v, 11.5, ui.FACE_REGULAR, l.dim))
+        }
+    } }
+}
+
+/// A bar with a knob that is dragged; `which` as in [[DockDo.Slide]].
+fn slider(mut v: ui.View<Msg>, l: Look, key: str, w: f32, part: f32, which: u8, held: bool) {
+    let at = std.f32.clamp(part, 0.0, 1.0)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(26.0) }) { mut v =>
+        v.col("track", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v => meter(mut v, l, "bar", w, 4.0, at, l.accent) }
+        v.row("knob", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: insets((w - 14.0) * at, 0.0, 0.0, 0.0) }) { mut v => v.rect("dot", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(l.text) }) }) }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, .. } => .Send(.Dock { what: .Slide { which, part: e.x / w, ends: false } })
+        .Move => if held { .Send(.Dock { what: .Slide { which, part: e.x / w, ends: false } }) } else { .Pass }
+        .Up { .. } | .Cancel => if held { .Send(.Dock { what: .Slide { which, part: e.x / w, ends: true } }) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+fn draw_center(d: Dock, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let s: view System = d.system
+    let inner = CENTER_W - 20.0
+    let off = tr("Off")
+    let yes = tr("On")
+    v.col("card", ui.Box { w: .Fixed(CENTER_W), h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0), style: panel_style(mut v, l) }) { mut v =>
+        v.row("radios", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            let half = (inner - 8.0) / 2.0
+            if s.wifi is .Some(on) { toggle_card(mut v, l, "wifi", half, if on { .Wifi } else { .WifiOff }, "Wi-Fi", if !on { off.clone() } else if s.net == "wifi" { s.net_name.clone() } else { yes.clone() }, on, .Dock { what: .Change { what: .Wifi { on: !on } } }) }
+            if s.bluetooth is .Some(on) { toggle_card(mut v, l, "blue", half, .Bluetooth, "Bluetooth", if on { yes.clone() } else { off.clone() }, on, .Dock { what: .Change { what: .Bluetooth { on: !on } } }) }
+        }
+        if s.net == "ethernet" { center_card(mut v, l, "cable", inner, 56.0) { mut v => v.row("in", ui.Box { h: .Hug, align: .Center, gap: 13.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            line_icon(mut v, "sign", .EthernetPort, 20.0, l.accent)
+            v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("name", "Ethernet", words(mut v, 13.0, ui.FACE_MEDIUM, l.text))
+                v.text("state", tr("Connected"), words(mut v, 11.5, ui.FACE_REGULAR, l.dim))
+            }
+        } } }
+        if s.player != "" && s.title != "" { center_card(mut v, l, "music", inner, 82.0) { mut v =>
+            v.row("in", ui.Box { h: .Hug, align: .Center, gap: 11.0 }) { mut v =>
+                let ground = v.style(ui.Style { radius: 8.0, bg: .Some(l.pick) })
+                v.col("cover", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: ground }) { mut v => line_icon(mut v, "sign", .Music, 21.0, l.accent) }
+                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("title", cut_to(mut v, s.title, 13.0, ui.FACE_MEDIUM, inner - 188.0), words(mut v, 13.0, ui.FACE_MEDIUM, l.text))
+                    v.text("artist", cut_to(mut v, s.artist, 11.5, ui.FACE_REGULAR, inner - 188.0), words(mut v, 11.5, ui.FACE_REGULAR, l.dim))
+                }
+                for (key, tip, icon, what) in [("back", "Previous", Line.SkipBack, "Previous"), ("play", "Play", if s.plays { Line.Pause } else { Line.Play }, "PlayPause"), ("next", "Next", Line.SkipForward, "Next")] {
+                    let style = press_style(mut v, l, false, 8.0)
+                    v.stack(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
+                        v.button_box("hit", "", .Fill, .Fill, style, .Dock { what: .Change { what: .Player { name: s.player.clone(), what: what.clone() } } })
+                        v.describe(0, tr(tip))
+                        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", icon, 16.0, l.text) }
+                    }
+                }
+            }
+            if s.length_s > 0 {
+                v.spacer("gap", .Fill, .Fixed(8.0))
+                meter(mut v, l, "at", inner - 22.0, 3.0, s.at_s.to_f32() / s.length_s.to_f32(), l.accent)
+            }
+        } }
+        if s.volume >= 0 { center_card(mut v, l, "sound", inner, 66.0) { mut v =>
+            v.row("in", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                round_switch(mut v, l, "mute", tr("Mute"), if s.muted { .VolumeX } else { .Volume }, 32.0, !s.muted, .Dock { what: .Change { what: .Mute } })
+                slider(mut v, l, "level", inner - 110.0, s.volume.to_f32() / 100.0, 0, d.sliding)
+                v.text("part", "${s.volume}", words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+            }
+            if s.sink != "" { v.text("sink", cut_to(mut v, s.sink, 11.0, ui.FACE_REGULAR, inner - 30.0), words(mut v, 11.0, ui.FACE_REGULAR, l.dim)) }
+        } }
+        if s.light >= 0 { center_card(mut v, l, "light", inner, 50.0) { mut v => v.row("in", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("sun", ui.Box { w: .Fixed(32.0), h: .Hug, align: .Center }) { mut v => line_icon(mut v, "sign", .Sun, 18.0, l.text) }
+            slider(mut v, l, "level", inner - 110.0, s.light.to_f32() / 100.0, 1, d.sliding)
+            v.text("part", "${s.light}", words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+        } } }
+        v.row("quick", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0, justify: .Center }) { mut v =>
+            if s.dark is .Some(on) { round_switch(mut v, l, "dark", tr("Dark"), .Moon, 32.0, on, .Dock { what: .Change { what: .Dark { on: !on } } }) }
+            if s.night is .Some(on) { round_switch(mut v, l, "night", tr("Night light"), .Eye, 32.0, on, .Dock { what: .Change { what: .Night { on: !on } } }) }
+            if s.quiet is .Some(on) { round_switch(mut v, l, "quiet", tr("Do not disturb"), if on { .BellOff } else { .Bell }, 32.0, on, .Dock { what: .Change { what: .Quiet { on: !on } } }) }
+            round_switch(mut v, l, "lock", tr("Lock"), .Lock, 32.0, false, .Dock { what: .Change { what: .Lock } })
+            round_switch(mut v, l, "set", tr("Settings"), .Settings, 32.0, false, .Dock { what: .Place { path: "settings:" } })
+        }
+    }
+}

@@ -1,0 +1,616 @@
+/// What the window shows. Nothing here draws or touches the disk; see `app/act.blood` and `app/draw.blood`.
+namespace opah
+
+/// What a tab lists.
+@derive(Copy, Eq)
+pub enum Showing { Folder, Trash, Found, Tagged, Archive, Remote, Home, Settings }
+
+/// What a path of the window is about. Besides folders there are "" (the trash), "home:", "settings:", "tag:3" and "sftp://...".
+/// (Whether a path goes into an archive is only known when it is read.)
+pub fn showing_of(path: [u8]) -> Showing {
+    if path.len == 0 { return .Trash }
+    if is_absolute(path) { return .Folder }
+    if is_remote(path) { return .Remote }
+    if starts_with(path, "tag:") { return .Tagged }
+    if starts_with(path, "settings:") { return .Settings }
+    .Home
+}
+
+pub fn Showing.lists(s: Showing) -> bool { s != .Home && s != .Settings }
+
+pub struct Tab {
+    showing: Showing
+    /// The folder; for [[Showing.Found]] the one that was searched.
+    path: std.bytes.Bytes
+    list: Listing
+    folded: FoldedNames
+    /// The rows on screen, as places in `list`: filtered, then sorted.
+    rows: Vec<u32>
+    spec: SortSpec
+    filter: str
+    /// By place in `list`.
+    picked: Vec<bool>
+    picks: u64
+    /// Rows, not places: the one keys move, and the one a range starts at.
+    cursor: u64
+    anchor: u64
+    scroll: f32
+    back: Vec<std.bytes.Bytes>
+    ahead: Vec<std.bytes.Bytes>
+    /// The items behind the rows, for [[Showing.Trash]].
+    trashed: Vec<TrashedItem>
+    /// For [[Showing.Archive]]: the archive, the folder inside it that is shown, all its items and the password that opened it.
+    archive: std.bytes.Bytes
+    inside: str
+    packed: Vec<ArchiveItem>
+    password: str
+    /// What each item is to its namesake in the other pane, by place in `list`; empty while nothing is compared.
+    marks: Vec<Against>
+    /// The answer of another machine is on its way.
+    waits: bool
+    /// Why the folder could not be read.
+    fault: str
+    /// The folder's own date when it was read: a later one means it changed.
+    stamp: i64
+    grid: bool
+}
+
+pub fn Tab.at(path: [u8]) -> Tab {
+    let p = bytes_of(path)
+    Tab {
+        showing: showing_of(p), path: p, list: Listing.new(), folded: Listing.new().folded(), rows: [], spec: SortSpec.default(), filter: "", picked: [], picks: 0
+        cursor: 0, anchor: 0, scroll: 0.0, back: [], ahead: [], trashed: [], archive: std.bytes.Bytes.new(), inside: "", packed: [], password: "", marks: [], waits: false, fault: "", stamp: 0, grid: false
+    }
+}
+
+/// Another folder in the same tab; [[App.read]] fills it.
+fn Tab.turn_to(mut t: Tab, path: [u8], showing: Showing) {
+    t.path = bytes_of(path)
+    t.showing = showing
+    t.filter = ""
+    t.fault = ""
+    t.marks = []
+    t.waits = false
+}
+
+/// The name on the tab, in English where it is a word.
+pub fn Tab.title(t: Tab) -> str needs { Words } {
+    match t.showing {
+        .Trash => tr("Trash")
+        .Found => tr("Search")
+        .Home => tr("Home")
+        .Settings => tr("Settings")
+        .Tagged => tr(TAG_NAMES[t.colour()])
+        .Remote => if t.path.len() > root_len(t.path) { text_of(leaf_of(t.path)) } else { text_of(t.path) }
+        _ => if t.path.len() <= 1 { tr("Computer") } else if leaf_of(t.path).len() == 0 { text_of(t.path.view_of()[0..t.path.len() - 1]) } else { text_of(leaf_of(t.path)) }
+    }
+}
+
+/// The colour of a tab that lists one.
+pub fn Tab.colour(t: Tab) -> u64 { std.num.min(whole_number(text_of(t.path.view_of()[std.num.min(t.path.len(), 4)..t.path.len()])), 6) }
+
+pub fn Tab.icon(t: Tab) -> Line {
+    match t.showing {
+        .Trash => .Trash
+        .Found => .Search
+        .Home => .House
+        .Settings => .Settings
+        .Tagged => .Tag
+        .Remote => .Server
+        .Archive => .Archive
+        .Folder => .Folder
+    }
+}
+
+/// The name of an item on screen: what a search found is shown by its path from the folder searched.
+pub fn Tab.shown_name(t: Tab, place: u64) -> str {
+    let raw = t.list.raw(place)
+    let n = if t.path.len() == 1 { 1 } else { t.path.len() + 1 }
+    if t.showing == .Found && raw.len > n && lies_in(raw, t.path) { text_of(raw[n..raw.len]) } else if t.showing == .Tagged { text_of(leaf_of(raw)) } else { text_of(raw) }
+}
+
+/// The path of an item of the listing.
+pub fn Tab.path_of(t: Tab, place: u64) -> std.bytes.Bytes {
+    match t.showing {
+        .Found | .Tagged => bytes_of(t.list.raw(place))
+        .Trash => t.trashed[place].original.clone()
+        _ => child_path(t.path, t.list.raw(place))
+    }
+}
+
+/// The picked items' paths, in the order of the rows.
+pub fn Tab.picked_paths(t: Tab) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for i in t.rows { if t.picked[i.to_u64()] { out.push(t.path_of(i.to_u64())) } }
+    out
+}
+
+/// The place in the listing of the only picked item.
+pub fn Tab.single(t: Tab) -> Option<u64> {
+    if t.picks != 1 { return .None }
+    for i in 0..t.picked.len() { if t.picked[i] { return .Some(i) } }
+    .None
+}
+
+pub fn Tab.pick_none(mut t: Tab) {
+    if t.picks > 0 { for i in 0..t.picked.len() { t.picked[i] = false } }
+    t.picks = 0
+}
+
+pub fn Tab.pick(mut t: Tab, row: u64, on: bool) {
+    if row >= t.rows.len() { return }
+    let i = t.rows[row].to_u64()
+    if t.picked[i] == on { return }
+    t.picked[i] = on
+    if on { t.picks += 1 } else { t.picks -= 1 }
+}
+
+/// A click on a row: alone it picks only that one, with Ctrl it adds or takes it, with Shift it picks from the anchor on.
+pub fn Tab.click(mut t: Tab, row: u64, adds: bool, spans: bool) {
+    if row >= t.rows.len() {
+        if !adds && !spans { t.pick_none() }
+        return
+    }
+    if spans {
+        if !adds { t.pick_none() }
+        let (from, to) = if t.anchor < row { (t.anchor, row) } else { (row, t.anchor) }
+        for i in from..to + 1 { t.pick(i, true) }
+    } else if adds {
+        t.pick(row, !t.picked[t.rows[row].to_u64()])
+        t.anchor = row
+    } else {
+        t.pick_none()
+        t.pick(row, true)
+        t.anchor = row
+    }
+    t.cursor = row
+}
+
+/// Filters and sorts again after the listing, the filter or the order changed. What was picked stays picked while it is in sight.
+pub fn Tab.arrange(mut t: Tab, hidden: bool) needs { Collation } {
+    let wanted = NameTest.filter(t.filter)
+    let rows = if wanted.finds_all() { Vec.from_fn<u32>(t.list.len(), { i => i.to_u32() }) } else { wanted.pick(t.list, t.folded) }
+    if !hidden && t.showing == .Folder { rows.retain({ i => !t.list.entries[i.to_u64()].is_hidden() }) }
+    t.list.sort(t.spec, mut rows)
+    t.rows = rows
+    let seen: Vec<bool> = Vec.filled(t.list.len(), false)
+    for i in t.rows { seen[i.to_u64()] = true }
+    t.picks = 0
+    for i in 0..t.picked.len() {
+        t.picked[i] = t.picked[i] && seen[i]
+        if t.picked[i] { t.picks += 1 }
+    }
+    if t.cursor >= t.rows.len() { t.cursor = if t.rows.is_empty() { 0 } else { t.rows.len() - 1 } }
+    if t.anchor >= t.rows.len() { t.anchor = t.cursor }
+}
+
+/// Puts a new listing in the tab. `keep`: the same folder read again, so names stay picked and the cursor stays on its item.
+pub fn Tab.fill(mut t: Tab, move list: Listing, keep: bool, hidden: bool) needs { Collation } {
+    let names: std.Map<str, bool> = std.Map.new()
+    let under = ""
+    if keep {
+        for i in 0..t.picked.len() { if t.picked[i] { names.insert(t.list.name(i), true) } }
+        if t.cursor < t.rows.len() { under = t.list.name(t.rows[t.cursor].to_u64()) }
+    }
+    t.marks = []
+    t.list = move list
+    t.folded = t.list.folded()
+    t.picked = Vec.filled(t.list.len(), false)
+    if !names.is_empty() { for i in 0..t.list.len() { if names.contains(t.list.name(i)) { t.picked[i] = true } } }
+    if !keep {
+        t.cursor = 0
+        t.anchor = 0
+        t.scroll = 0.0
+    }
+    t.arrange(hidden)
+    if under != "" { let _ = t.point_at(under) }
+}
+
+/// The items of an archive that stand in the folder `inside`. A folder that only its items name is there too.
+pub fn packed_list(items: [ArchiveItem], inside: str) -> Listing {
+    let l = Listing.new()
+    let known: std.Map<str, bool> = std.Map.new()
+    let under = if inside == "" { "" } else { "$inside/" }
+    for i in items {
+        if !i.path.starts_with(under) || i.path.len() <= under.len() { continue }
+        let rest = i.path[under.len()..i.path.len()].clone()
+        let deep = false
+        for k in 0..rest.len() { if rest.byte(k) == '/' {
+            rest = rest[0..k].clone()
+            deep = true
+            break
+        } }
+        if known.contains(rest) { continue }
+        known.insert(rest.clone(), true)
+        let e = Entry.named()
+        e.modified_ms = (i.time ?? 0) * 1000
+        e.created_ms = e.modified_ms
+        if deep || i.is_folder { e.flags = IS_DIR } else {
+            e.size = i.size
+            e.mode = i.mode
+            if i.link != "" { e.flags = IS_LINK }
+        }
+        l.push(rest, move e)
+        l.names.push_byte(0)
+    }
+    l
+}
+
+/// Moves the cursor to the item of that name, if it is in sight.
+pub fn Tab.point_at(mut t: Tab, name: str) -> bool {
+    let wanted: [u8] = name
+    for k in 0..t.rows.len() {
+        if t.list.raw(t.rows[k].to_u64()) == wanted {
+            t.cursor = k
+            t.anchor = k
+            return true
+        }
+    }
+    false
+}
+
+pub struct Pane { tabs: Vec<Tab>, at: u64 }
+
+/// `used`: how full a disk is, below 0 for what is no disk. `tint`: the colour of a tag, 0 for the accent.
+pub struct Place { label: str, path: std.bytes.Bytes, line: Line, group: Group, used: f32, free: u64, size: u64, tint: u32 }
+
+@derive(Copy, Eq)
+pub enum Group { Top, Pinned, Drives, Network, Tags, Bin }
+
+pub fn Group.text(g: Group) -> str { match g { .Top | .Bin => "", .Pinned => "Pinned", .Drives => "Drives", .Network => "Network", .Tags => "Tags" } }
+
+/// The files that wait to be pasted.
+pub struct Clip { paths: Vec<std.bytes.Bytes>, cut: bool }
+
+/// What Ctrl+Z takes back.
+pub enum Undo {
+    /// Moves and renames.
+    Moves { done: Vec<Moved>, what: str }
+    /// Items put in the trash; `to` is where each lies there.
+    Trashed { done: Vec<Moved> }
+    /// Copies: they go to the trash.
+    Copies { done: Vec<Moved> }
+}
+
+/// The box in the middle that waits for an answer.
+pub enum Dialog {
+    None
+    Rename { old: str }
+    RenameMany
+    NewFolder
+    NewFile
+    /// Looking through all folders below.
+    Search
+    /// Deleting for good, or the whole trash when there are no paths.
+    Delete { paths: Vec<std.bytes.Bytes> }
+    /// Items whose name is taken where they go.
+    Taken { kind: TransferKind, paths: Vec<std.bytes.Bytes>, folder: std.bytes.Bytes, count: u64 }
+    Report { title: str, lines: Vec<str> }
+    Password { path: std.bytes.Bytes }
+    Connect
+    Pack
+    /// All commands and places, found by a few letters.
+    Palette
+}
+
+/// `theme` and `accent` are places in [[THEMES]] and [[ACCENTS]]; `language` is "" for the system's.
+pub struct Settings {
+    theme: u64, accent: u64, language: str
+    hidden: bool, preview: bool, relative: bool, grid: bool, thumbs: bool, side: bool, ask: bool
+    /// How wide a tile of the grid is, at most.
+    tile: f32
+    pins: Vec<str>
+    servers: Vec<str>
+    /// The groups of the sidebar that are folded in, by number.
+    folded: u32
+}
+
+pub enum Preview { Nothing, Waiting, Shown }
+
+/// The picture of an item of the grid.
+pub enum Thumb { Waiting, None, Ready { id: ui.ImageId, w: f32, h: f32 } }
+
+@derive(Copy, Eq)
+pub enum MenuKind { Context, New, More, Sort, View, Tag, Convert, Place }
+
+@derive(Copy)
+pub struct Menu { x: f32, y: f32, kind: MenuKind, place: u64 }
+
+/// A line of the list of finished work.
+pub struct Past { text: str, bad: bool, at_ms: i64 }
+
+pub struct App {
+    panes: Vec<Pane>
+    active: u64
+    places: Vec<Place>
+    clip: Clip
+    undo: Vec<Undo>
+    dialog: Dialog
+    /// The text in the dialog's box, or the pattern of a rename.
+    typed: str
+    /// The way of a bulk rename: pattern, find and replace, letter case.
+    way: u8
+    typed2: str
+    /// The items of a bulk rename and what each would be called.
+    renames: Vec<RenameItem>
+    names: Vec<NewName>
+    /// Where the open menu stands, and whether it is about picked items.
+    menu: Option<Menu>
+    settings: Settings
+    /// What the last operation did, until `note_until`.
+    note: str
+    note_bad: bool
+    note_until: u64
+    /// The note that has a timer already.
+    note_timed: u64
+    /// When the folders on the screen were looked at last.
+    watched_ms: i64
+    /// The operation that runs, "" when none does.
+    busy: str
+    /// Done and all, of items and bytes, as last read.
+    at: (u64, u64, u64, u64)
+    preview: Preview
+    /// The path the preview is about.
+    preview_of: std.bytes.Bytes
+    seen: Seen
+    picture: Option<(ui.ImageId, f32, f32)>
+    /// The page of a document, from 1.
+    page: u64
+    sums: Option<Sums>
+    playing: bool
+    /// Pictures of files by path and date.
+    thumbs: std.Map<str, Thumb>
+    thumbs_out: u64
+    tags: Tags
+    /// Passwords of other machines, by address, until the window closes.
+    secrets: std.Map<str, str>
+    /// What waits for a password: 0 an archive to look into, 1 one to unpack, 2 another machine.
+    locked: u8
+    /// The unpacking that starts anew with the password.
+    again: Option<Job>
+    typed3: str
+    past: Vec<Past>
+    tasks: bool
+    /// The theme and accent the desktop has.
+    system_look: (u8, u64)
+    /// Sizes of folders that were asked for.
+    folder_sizes: std.Map<str, u64>
+    icons: Vec<ui.ImageId>
+    /// Letters typed one after another point at a name.
+    letters: str
+    letters_ns: u64
+    drag: Option<Drag>
+    path_edit: Option<str>
+    now_ms: i64
+    width: f32
+    height: f32
+    ticking: bool
+    /// Work for the threads beside the window, and what came back from them. The window carries both, so that the state needs no threads.
+    jobs_out: Vec<(Lane, Job)>
+    done_in: Vec<Done>
+    /// The count of done work starts again, or the work is to stop.
+    fresh: bool
+    stop: bool
+    /// The listing got the keys when the window opened.
+    began: bool
+    /// This is the desktop itself, see `app/desk.blood`; its picture and the file of it.
+    desk: bool
+    wall: Option<(ui.ImageId, str)>
+    /// The desktop draws no frame: the window has its own.
+    bare: bool
+    /// The scroll bar is held.
+    on_bar: bool
+    /// Operations asked for and not finished.
+    running: u64
+    /// How long reading the last folder took.
+    folder_ms: u64
+    /// The place picked in the list of all commands.
+    choice: u64
+    /// Sound or film: how far it is, and whether it is to stop.
+    play_ms: u64
+    /// Counts the starts, so that a late word of an earlier one is not taken for this one's.
+    play_run: u64
+    stop_play: bool
+    /// The two panes are compared as long as this is on.
+    comparing: bool
+    recent: Vec<(std.bytes.Bytes, i64)>
+    /// What is typed in the box of the settings page.
+    wanted: str
+}
+
+/// The threads beside the window: a look at a file must not wait for a long copy.
+@derive(Copy, Eq)
+pub enum Lane { Long, Look, Thumb, Play, Net }
+
+/// Items carried with the pointer.
+@derive(Copy)
+pub struct Drag { from_x: f32, from_y: f32, x: f32, y: f32, moving: bool, pane: u64, row: u64
+    /// The row was one of several picked: only a release without a move picks it alone.
+    alone: bool
+}
+
+pub fn App.tab(a: view App) -> view Tab from { a } {
+    let p: view Pane = a.panes[a.active]
+    p.tabs[p.at]
+}
+
+@derive(Copy, Eq)
+pub enum Act {
+    Open, OpenTab, Back, Ahead, Up, Reload, Home
+    Copy, Cut, Paste, Trash, Delete, Rename, NewFolder, NewFile, Undo, PickAll, PickNone, PickOthers, Duplicate
+    NewTab, CloseTab, NextTab, Dual, Preview, Hidden, Theme, Grid, Details, Relative, Side
+    Find, Search, PathEdit, Extract, Pack, Sizes, Doubles, Restore, EmptyTrash, Cancel, Escape
+    First, Last, PageUp, PageDown, CopyPath, Minimize, Maximize, Quit
+    Compare, CompareDeep, PickDifferent, Connect, Settings, Tasks, Palette, Terminal, Hash, Play, PageBefore, PageAfter
+    Larger, Smaller, Pin, Unpin, FolderSizes, Eject, Computer, OpenLocation, ClearTasks, CopyAcross, MoveAcross, Desktop, Dock
+}
+
+@derive(Copy, Eq)
+pub enum Setting { Theme, Accent, Hidden, Preview, Relative, Grid, Thumbs, Ask, Side, Tile }
+
+pub enum Msg {
+    Dock { what: DockDo }
+    /// A folder on the screen has changed, or a note has stood long enough.
+    Nudge
+    Do { act: Act }
+    Step { by: i64, spans: bool }
+    Down { pane: u64, x: f32, y: f32, at_x: f32, at_y: f32, clicks: u32, right: bool, adds: bool, spans: bool }
+    Drags { x: f32, y: f32 }
+    Release { x: f32, y: f32, copies: bool }
+    Wheel { pane: u64, dy: f32, zooms: bool }
+    Bar { pane: u64, ratio: f32 }
+    BarUp
+    /// Moves (0) or resizes the window; see [[ui.Window.grab]].
+    Grab { edge: u8 }
+    /// Plays from a part of the length on.
+    Seek { part: f32 }
+    Letter { text: str }
+    Sort { pane: u64, key: SortKey }
+    Crumb { pane: u64, len: u64 }
+    Place { at: u64 }
+    PickTab { pane: u64, at: u64 }
+    ShutTab { pane: u64, at: u64 }
+    Filter { pane: u64, text: str }
+    Type { text: str }
+    Type2 { text: str }
+    TypePath { text: str }
+    Way { to: u8 }
+    Type3 { text: str }
+    Menu { kind: MenuKind, x: f32, y: f32, place: u64 }
+    /// A setting gets a value; a switch is turned when the value is 9.
+    Set { what: Setting, to: u64 }
+    Language { to: str }
+    Tag { colour: u64 }
+    Convert { to: str }
+    SortBy { key: SortKey }
+    Fold { group: Group }
+    Go { path: std.bytes.Bytes }
+    Choose { at: u64 }
+    Point { at: u64 }
+    PlaceMenu { at: u64, x: f32, y: f32 }
+    Yes
+    No
+    Answer { how: Conflict }
+    Tick
+    Watch
+}
+
+pub const ROW_H: f32 = 32.0
+pub const TITLE_H: f32 = 42.0
+pub const NAV_H: f32 = 44.0
+pub const SIDE_W: f32 = 212.0
+pub const PREVIEW_W: f32 = 292.0
+pub const TOOLBAR_H: f32 = 44.0
+pub const HEAD_H: f32 = 32.0
+pub const STATUS_H: f32 = 30.0
+pub const PLACE_H: f32 = 30.0
+pub const DRIVE_H: f32 = 36.0
+pub const GROUP_H: f32 = 30.0
+
+pub const TILE_LEAST: f32 = 96.0
+pub const TILE_MOST: f32 = 380.0
+
+/// The part of the window beside the sidebar.
+pub fn App.side_w(a: App) -> f32 { if a.desk { 0.0 } else if a.settings.side { SIDE_W } else { 8.0 } }
+
+/// Whether the preview stands beside the files: not on a page without files, and not where it would leave no room for them.
+pub fn App.shows_preview(a: App) -> bool { !a.desk && a.settings.preview && a.tab().showing.lists() && a.width > 860.0 }
+
+/// The width of one pane's listing.
+pub fn App.pane_w(a: App) -> f32 {
+    if a.desk { return a.width }
+    let w = a.width - a.side_w() - 10.0 - (if a.shows_preview() { PREVIEW_W } else { 0.0 }) - (if a.panes.len() == 2 { 1.0 } else { 0.0 })
+    std.num.max(120.0, if a.panes.len() == 2 { w / 2.0 } else { w })
+}
+
+/// Where the panes start, from the top of the window.
+pub fn App.panes_y(a: App) -> f32 { if a.desk { DESK_TOP } else { 131.0 } }
+
+/// What stands over the files of a pane: its path when there are two, and the names of the columns.
+pub fn App.over_list(a: App, t: Tab) -> f32 { (if t.grid { 0.0 } else { HEAD_H }) + (if a.panes.len() == 2 { HEAD_H } else { 0.0 }) }
+
+/// The height of the listing.
+pub fn App.list_h(a: App, t: Tab) -> f32 { std.num.max(40.0, a.height - a.panes_y() - (if a.desk { DESK_LOW } else { STATUS_H + 10.0 }) - a.over_list(t)) }
+
+/// How many items stand side by side.
+pub fn App.columns(a: App, t: Tab) -> u64 { if t.grid { std.num.max(1u64, whole((a.pane_w() - 20.0) / a.tile())) } else { 1 } }
+
+/// How wide a tile is at most.
+fn App.tile(a: App) -> f32 { if a.desk { DESK_TILE } else { a.settings.tile } }
+
+pub fn App.tile_w(a: App, t: Tab) -> f32 { (a.pane_w() - 20.0) / a.columns(t).to_f32() }
+pub fn App.tile_h(a: App) -> f32 { a.tile() * 0.78 + 40.0 }
+
+/// The height of a row of the listing or the grid.
+pub fn App.line_h(a: App, t: Tab) -> f32 { if t.grid { a.tile_h() } else { ROW_H } }
+
+/// How many lines the items need. On the desktop the lines are as many as fit, and the items go down the columns.
+pub fn App.lines(a: App, t: Tab) -> u64 {
+    let need = (t.rows.len() + a.columns(t) - 1) / a.columns(t)
+    if a.desk { std.num.max(std.num.max(whole(a.list_h(t) / a.line_h(t)), need), 1) } else { need }
+}
+
+/// The row that stands at a place of the grid.
+pub fn App.row_in(a: App, t: Tab, line: u64, column: u64) -> u64 { if a.desk { column * a.lines(t) + line } else { line * a.columns(t) + column } }
+
+/// The line a row is on.
+pub fn App.line_of(a: App, t: Tab, row: u64) -> u64 { if a.desk { row % a.lines(t) } else { row / a.columns(t) } }
+
+pub fn App.content_h(a: App, t: Tab) -> f32 { a.lines(t).to_f32() * a.line_h(t) + (if a.desk { 0.0 } else { 12.0 }) }
+
+/// The row at a point of the listing.
+pub fn App.row_at(a: App, t: Tab, x: f32, y: f32) -> Option<u64> {
+    if y < 0.0 || x < 0.0 { return .None }
+    let row = whole((y + t.scroll) / a.line_h(t))
+    if t.grid {
+        let col = whole((x - 8.0) / a.tile_w(t))
+        if x < 8.0 || col >= a.columns(t) { return .None }
+        if row >= a.lines(t) { return .None }
+        row = a.row_in(t, row, col)
+    }
+    if row < t.rows.len() { .Some(row) } else { .None }
+}
+
+/// A length without its fraction, 0 for one below 0.
+fn whole(x: f32) -> u64 { if x > 0.0 { x.to_u64() } else { 0 } }
+
+/// What the sidebar shows, from the top: the heads of groups and the places, with where each starts. What finds no room is left out.
+@derive(Copy)
+pub struct SideRow { y: f32, h: f32, group: Group, is_head: bool, place: u64 }
+
+pub fn App.side_rows(a: App) -> Vec<SideRow> {
+    let out: Vec<SideRow> = []
+    let y: f32 = TITLE_H + NAV_H + 4.0
+    let last: Group = .Top
+    let room = a.height - 48.0
+    for i in 0..a.places.len() {
+        let g = a.places[i].group
+        if g != last {
+            y += 6.0
+            if g.text() != "" {
+                if y + GROUP_H > room { break }
+                out.push(SideRow { y, h: GROUP_H, group: g, is_head: true, place: 0 })
+                y += GROUP_H
+            }
+            last = g
+        }
+        if a.is_folded(g) { continue }
+        let h = if a.places[i].used >= 0.0 { DRIVE_H } else { PLACE_H }
+        if y + h > room { break }
+        out.push(SideRow { y, h, group: g, is_head: false, place: i })
+        y += h
+    }
+    out
+}
+
+pub fn Group.bit(g: Group) -> u32 { match g { .Top => 1, .Pinned => 2, .Drives => 4, .Network => 8, .Tags => 16, .Bin => 32 } }
+pub fn App.is_folded(a: App, g: Group) -> bool { a.settings.folded & g.bit() != 0 }
+
+/// The colours of now.
+pub fn App.look(a: App) -> Look {
+    let theme = if a.settings.theme == 0 { a.system_look.0 } else { a.settings.theme.to_u8() }
+    look_of(theme, if a.settings.accent == 0 { a.system_look.1 } else { a.settings.accent })
+}
+
+/// The pictures of a file are asked for by path and date: a changed file gets a new one.
+pub fn thumb_key(path: [u8], e: Entry) -> str { "${e.modified_ms} ${text_of(path)}" }

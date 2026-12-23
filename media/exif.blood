@@ -1,0 +1,134 @@
+/// What a camera wrote beside a photo.
+namespace opah
+
+pub struct Exif { orientation: u32, facts: Vec<(str, str)> }
+
+@inline
+fn exif_u16(d: [u8], at: u64, big: bool) -> u64 {
+    if at + 2 > d.len { return 0 }
+    if big { (d[at].to_u64() << 8) | d[at + 1].to_u64() } else { (d[at + 1].to_u64() << 8) | d[at].to_u64() }
+}
+
+@inline
+fn exif_u32(d: [u8], at: u64, big: bool) -> u64 {
+    if big { (exif_u16(d, at, big) << 16) | exif_u16(d, at + 2, big) } else { (exif_u16(d, at + 2, big) << 16) | exif_u16(d, at, big) }
+}
+
+/// The segments of a JPEG before its picture: `sink` gets the marker and the body, and says whether to go on.
+fn jpeg_segments(d: [u8], sink: |u8, [u8]| -> bool) {
+    let at: u64 = 2
+    while at + 4 <= d.len {
+        if d[at] != 0xFF { return }
+        let mark = d[at + 1]
+        if mark == 0xFF { at += 1; continue }
+        if mark == 0xD9 || mark == 0xDA { return }
+        if mark >= 0xD0 && mark <= 0xD7 || mark == 1 { at += 2; continue }
+        let n = exif_u16(d, at + 2, true)
+        if n < 2 || at + 2 + n > d.len { return }
+        if !sink(mark, d[at + 4..at + 2 + n]) { return }
+        at += 2 + n
+    }
+}
+
+pub fn jpeg_size(d: [u8]) -> Option<(u64, u64)> {
+    let w: u64 = 0
+    let h: u64 = 0
+    jpeg_segments(d, { mark, body =>
+        if mark >= 0xC0 && mark <= 0xCF && mark != 0xC4 && mark != 0xC8 && mark != 0xCC && body.len >= 5 {
+            h = exif_u16(body, 1, true)
+            w = exif_u16(body, 3, true)
+            false
+        } else { true }
+    })
+    if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+}
+
+pub fn exif_of(d: [u8]) -> Exif {
+    let e = Exif { orientation: 1, facts: [] }
+    jpeg_segments(d, { mark, body =>
+        if mark == 0xE1 && body.len > 14 && starts_with(body, "Exif") {
+            read_tiff(body[6..body.len], mut e)
+            false
+        } else { true }
+    })
+    e
+}
+
+fn exif_text(d: [u8], at: u64, n: u64) -> str {
+    if at + n > d.len || n > 4096 { return "" }
+    let end = std.bytes.find_byte(d, at, at + n, 0)
+    text_of(d[at..std.num.min(end, at + n)]).trim().clone()
+}
+
+fn read_tiff(d: [u8], mut e: Exif) {
+    if d.len < 8 { return }
+    let big = d[0] == 'M'
+    let make = ""
+    let model = ""
+    let next: Vec<u64> = [exif_u32(d, 4, big)]
+    let seen: u64 = 0
+    while next.try_pop() is .Some(at) {
+        seen += 1
+        if at == 0 || seen > 4 || at + 2 > d.len { continue }
+        let n = exif_u16(d, at, big)
+        for k in 0..std.num.min(n, 200) {
+            let f = at + 2 + k * 12
+            if f + 12 > d.len { break }
+            let tag = exif_u16(d, f, big)
+            let count = exif_u32(d, f + 4, big)
+            let value = exif_u32(d, f + 8, big)
+            match tag {
+                0x112 => {
+                    let o = exif_u16(d, f + 8, big)
+                    if o >= 1 && o <= 8 { e.orientation = o.to_u32() }
+                }
+                0x10F => { make = exif_text(d, if count > 4 { value } else { f + 8 }, count) }
+                0x110 => { model = exif_text(d, if count > 4 { value } else { f + 8 }, count) }
+                0x9003 => e.facts.push(("Taken", exif_text(d, value, count)))
+                0x8769 => next.push(value)
+                0x829A => {
+                    let (a, b) = (exif_u32(d, value, big), exif_u32(d, value + 4, big))
+                    if a > 0 && b > 0 { e.facts.push(("Exposure", if a >= b { "${a / b} s" } else { "1/${(b + a / 2) / a} s" })) }
+                }
+                0x829D => {
+                    let (a, b) = (exif_u32(d, value, big), exif_u32(d, value + 4, big))
+                    if b > 0 { e.facts.push(("Aperture", "f/${a / b}.${a * 10 / b % 10}")) }
+                }
+                0x920A => {
+                    let (a, b) = (exif_u32(d, value, big), exif_u32(d, value + 4, big))
+                    if b > 0 { e.facts.push(("Focal length", "${a / b} mm")) }
+                }
+                0x8827 => e.facts.push(("ISO", "${exif_u16(d, f + 8, big)}"))
+                _ => {}
+            }
+        }
+    }
+    if model != "" { e.facts.push(("Camera", if make == "" || model.starts_with(make) { model } else { "$make $model" })) }
+}
+
+/// Turns a picture the way its camera was held.
+fn upright(b: Bitmap, turn: u32) -> Bitmap {
+    let swaps = turn >= 5
+    let (w, h) = if swaps { (b.h, b.w) } else { (b.w, b.h) }
+    let out: Vec<u8> = Vec.filled(b.rgba.len(), 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match turn {
+                2 => (b.w - 1 - x, y)
+                3 => (b.w - 1 - x, b.h - 1 - y)
+                4 => (x, b.h - 1 - y)
+                5 => (y, x)
+                6 => (y, b.h - 1 - x)
+                7 => (b.w - 1 - y, b.h - 1 - x)
+                8 => (b.w - 1 - y, x)
+                _ => (x, y)
+            }
+            let from = (sy * b.w + sx) * 4
+            let to = (y * w + x) * 4
+            for k in 0..4 { out[to + k] = b.rgba[from + k] }
+        }
+    }
+    Bitmap { w, h, rgba: move out }
+}
+
+pub fn starts_with(d: [u8], word: [u8]) -> bool { d.len >= word.len && d[0..word.len] == word }

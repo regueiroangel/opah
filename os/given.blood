@@ -1,0 +1,20 @@
+/// What the process was started with, for the threads: the system's own environment may only be read by the first one.
+namespace opah
+
+pub shareable service Given {
+    fn var(name: str) -> Option<str>
+}
+
+pub layer Given.Of(move vars: Map<str, str>): Given {
+    fn var(name: str) -> Option<str> {
+        if vars.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+        .None
+    }
+}
+
+/// The variables this program asks for.
+pub fn given_vars() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    for name in ["HOME", "PATH", "USER", "LOGNAME", "LANG", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR", "TMPDIR", "SYSTEMROOT", "USERPROFILE"] { if std.sys.Env.var(name) is .Some(v) { out.insert(name.clone(), v) } }
+    out
+}

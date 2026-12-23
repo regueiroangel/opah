@@ -1,0 +1,44 @@
+/// The times of files in a zip and in old RAR archives: local wall clock time in steps of two seconds, as MS-DOS packed it.
+namespace opah
+
+const CENTRAL_ENTRY: u32 = 0x02014B50
+const CENTRAL_END: u32 = 0x06054B50
+/// 1 January 1980, midnight: the first time there is, and what stands for no time.
+const DOS_START: u32 = 0x00210000
+
+fn seconds_of(at: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(at.date) * 86400 + at.time.hour.to_i64() * 3600 + at.time.minute.to_i64() * 60 + at.time.second.to_i64()
+}
+
+fn local_time(s: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: std.num.clamp(s, -9000000000i64, 9000000000i64) * 1000000000 }
+    try { std.time.local(t)? } catch { std.sys.IoError { .. } => std.time.utc(t) }
+}
+
+/// The date in the high half and the time in the low one.
+pub fn dos_time(s: i64) -> u32 needs { std.sys.Clock } {
+    let at = local_time(s)
+    let year = at.date.year.to_i64()
+    if year < 1980 || year > 2107 { return DOS_START }
+    let day = ((year - 1980).to_u32() << 9) | (at.date.month.to_u32() << 5) | at.date.day.to_u32()
+    (day << 16) | (at.time.hour.to_u32() << 11) | (at.time.minute.to_u32() << 5) | (at.time.second.to_u32() / 2)
+}
+
+/// The clock on the wall at a packed time, counted as if it were in UTC, or None for no time and for a day that is none.
+fn wall_time_of_dos(dos: u32) -> Option<i64> {
+    let month = (dos >> 21) & 15
+    let day = (dos >> 16) & 31
+    if dos == DOS_START || month < 1 || month > 12 || day < 1 { return .None }
+    let first = std.time.days_from_civil(std.time.Date { year: 1980 + (dos >> 25).to_i32(), month: std.time.Month(month.to_u8()), day: std.time.Day(1) })
+    .Some((first + day.to_i64() - 1) * 86400 + ((dos >> 11) & 31).to_i64() * 3600 + ((dos >> 5) & 63).to_i64() * 60 + (dos & 31).to_i64() * 2)
+}
+
+/// Seconds since 1970 of what the clock on the wall showed here.
+fn time_of_wall(wall: i64) -> i64 needs { std.sys.Clock } {
+    // (the clock's distance from UTC depends on the time sought: the second look settles it, but for the hour a change of clocks repeats)
+    let near = wall - (seconds_of(local_time(wall)) - wall)
+    wall - (seconds_of(local_time(near)) - near)
+}
+
+/// Seconds since 1970 of a packed time.
+pub fn time_of_dos(dos: u32) -> Option<i64> needs { std.sys.Clock } { if wall_time_of_dos(dos) is .Some(w) { .Some(time_of_wall(w)) } else { .None } }

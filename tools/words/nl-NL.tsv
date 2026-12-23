@@ -1,0 +1,106 @@
+A folder cannot go into itself	Een map past niet in zichzelf
+A name cannot end with a dot or a space	Een naam mag niet eindigen op een punt of spatie
+All commands…	Alle opdrachten…
+An item is no longer there	Een item is er niet meer
+Another item gets the same name	Een ander item krijgt dezelfde naam
+Aperture	Diafragma
+Ask before anything is deleted permanently	Vragen voordat iets definitief wordt verwijderd
+Bit rate	Bitsnelheid
+Blood	Bloed
+Bluetooth	Bluetooth
+Close the desktop	Bureaublad sluiten
+Close the dock	Dock sluiten
+Command or place	Opdracht of plaats
+Compare folders	Mappen vergelijken
+Compare folders by content	Mappen op inhoud vergelijken
+Compared	Vergeleken
+Comparing files	Bestanden vergelijken
+Connect to a server	Verbinden met een server
+Connect to a server…	Verbinden met een server…
+Control center	Bedieningspaneel
+Convert to	Converteren naar
+Convert to…	Converteren naar…
+Converted	Geconverteerd
+Converting	Converteren
+Copied	Gekopieerd
+Copy the items to this computer first	Kopieer de items eerst naar deze computer
+Creating	Aanmaken
+Dates as time passed	Datums als verstreken tijd
+Duplicate files	Dubbele bestanden
+Empty the trash?	Prullenbak legen?
+Emptying the trash	Prullenbak legen
+Encrypted	Versleuteld
+Ethernet	Ethernet
+Exposure	Belichting
+Extracted	Uitgepakt
+Files whose name starts with a dot	Bestanden waarvan de naam met een punt begint
+Find duplicate files	Dubbele bestanden zoeken
+Focal length	Brandpuntsafstand
+Folders with the same name are joined. What should happen to the files?	Mappen met dezelfde naam worden samengevoegd. Wat moet er met de bestanden gebeuren?
+Genre	Genre
+In the grid; Ctrl and the wheel change it too	In het raster; Ctrl en het muiswiel wijzigen het ook
+It can be taken out now	Het kan nu worden verwijderd
+It is not there	Het is er niet
+Items cannot be taken out of an archive	Uit een archief kan niets worden verwijderd
+Items cannot go into an archive: pack them anew	Aan een archief kan niets worden toegevoegd: pak het opnieuw in
+Maximize	Maximaliseren
+Minimize	Minimaliseren
+Moved	Verplaatst
+Moved to the trash	Naar de prullenbak verplaatst
+New tabs show pictures in place of rows	Nieuwe tabbladen tonen afbeeldingen in plaats van rijen
+No differences	Geen verschillen
+No item has this tag yet	Nog geen item heeft dit label
+No terminal is installed	Er is geen terminal geïnstalleerd
+Nothing to convert to: select pictures, films, songs or documents	Niets om te converteren: selecteer afbeeldingen, films, nummers of documenten
+Open folders as a grid	Mappen als raster openen
+Page size	Pagina
+Password (empty: SSH key or guest)	Wachtwoord (leeg: SSH-sleutel of gast)
+Password (optional, AES-256)	Wachtwoord (optioneel, AES-256)
+Pictures, films, songs, documents and fonts show what is in them	Afbeeldingen, films, nummers, documenten en lettertypen tonen hun inhoud
+Pinned folders, drives, servers and tags	Vastgezette mappen, stations, servers en labels
+Regex	Regex
+Renaming	Naam wijzigen
+Restored	Hersteld
+Restoring	Herstellen
+Right-click an app to pin it	Klik met rechts op een app om die vast te zetten
+Search apps, files and the web	Apps, bestanden en het web doorzoeken
+Searching	Zoeken
+Select what differs	Selecteer wat verschilt
+Space taken by the copies: {}	Ruimte ingenomen door de kopieën: {}
+System follows the desktop, Black is for OLED screens	Systeem volgt het bureaublad; Zwart is voor OLED-schermen
+Taken	Genomen
+Taken back	Teruggedraaid
+The archive is damaged or of an unknown kind	Het archief is beschadigd of van een onbekend type
+The archive is too large	Het archief is te groot
+The archive names a path outside its folder	Het archief noemt een pad buiten zijn map
+The archive needs a password	Het archief heeft een wachtwoord nodig
+The connection was lost	De verbinding is verbroken
+The file cannot be read	Het bestand kan niet worden gelezen
+The folder has another item with this name	De map heeft al een item met deze naam
+The other machine wants a password or a key	De andere computer vraagt een wachtwoord of sleutel
+The other side answered something else	De andere kant antwoordde iets anders
+The other side refused	De andere kant weigerde
+The other side speaks no SFTP	De andere kant spreekt geen SFTP
+The pane on the right with the picture and the facts of the selected file	Het deelvenster rechts met de afbeelding en gegevens van het gekozen bestand
+The sound could not be played	Het geluid kon niet worden afgespeeld
+There is nothing to undo	Er is niets om ongedaan te maken
+These items are in the trash; Shift+Delete deletes them permanently	Deze items zitten in de prullenbak; Shift+Delete verwijdert ze definitief
+These items cannot go to the trash	Deze items kunnen niet naar de prullenbak
+This file cannot be shown	Dit bestand kan niet worden getoond
+This is no address	Dit is geen adres
+This is no address of a server	Dit is geen serveradres
+Trash emptied	Prullenbak geleegd
+Undoing the copy	Kopiëren ongedaan maken
+Undoing the move	Verplaatsen ongedaan maken
+Undoing the rename	Naamswijziging ongedaan maken
+Undoing the trash	Uit de prullenbak halen
+Used for selection, icons and buttons	Voor selectie, pictogrammen en knoppen
+User name	Gebruikersnaam
+Words, *.pdf, ext:jpg,png or a pattern like img-?.png	Woorden, *.pdf, ext:jpg,png of een patroon als img-?.png
+based on rustyfiles by Özer Güzel	gebaseerd op rustyfiles van Özer Güzel
+different	anders
+only here	alleen hier
+{a} free of {b}	{a} vrij van {b}
+{} File	{}-bestand
+{} items already exist here	{} items bestaan hier al
+“5 min ago” for a week, then the date	“5 min geleden” een week lang, daarna de datum

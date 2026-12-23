@@ -1,0 +1,130 @@
+/// Opens the window and keeps it going.
+namespace opah
+
+/// Shows `folder` (the start page when empty) until the window closes. 0, or 1 when no window could be opened.
+pub fn run_window(folder: str, desk: bool) -> u8 needs { ActNeeds, Given, std.sys.Random, std.sys.Stdio, WakeSys } {
+    let wanted = Settings.load().language
+    Words.speak(if wanted == "" { system_language() } else { wanted })
+    let user = User.now()
+    let long: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer (move long).release()
+    let looks: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer (move looks).release()
+    let thumbs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer (move thumbs).release()
+    let plays: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer (move plays).release()
+    let nets: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer (move nets).release()
+    let results: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    defer (move results).release()
+    // The folder is read while the window opens, which takes as long.
+    let early: std.sync.Channel<Option<Tab>> = std.sync.Channel.unbounded()
+    defer (move early).release()
+    let at = if folder == "" { bytes_of("home:") } else if folder.contains(":") { bytes_of(folder) } else { absolute([folder.clone()], 0, 1)[0].clone() }
+    let hidden = Settings.load().hidden
+    let watched = Watched.new()
+    defer (move watched).release()
+    let progress = Progress.new()
+    let playing = Progress.new()
+    let beside = Progress.new()
+    let code: u8 = 0
+    scope {
+        let a = fork { run_jobs(user, long, results, progress) }
+        let b = fork { run_jobs(user, looks, results, beside) }
+        let c = fork { run_jobs(user, thumbs, results, beside) }
+        let d = fork { run_jobs(user, thumbs, results, beside) }
+        let e = fork {
+            read_early(at, hidden, early)
+            run_and_watch(user, plays, results, playing, watched)
+        }
+        let f = fork { run_jobs(user, nets, results, beside) }
+        code = show(at, early, desk, long, looks, thumbs, plays, nets, results, progress, playing, watched)
+        progress.cancel()
+        playing.cancel()
+        beside.cancel()
+        long.close()
+        looks.close()
+        thumbs.close()
+        plays.close()
+        nets.close()
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+        d.join_ok()
+        e.join_ok()
+        f.join_ok()
+    }
+    code
+}
+
+fn read_early(path: [u8], hidden: bool, to: std.sync.Channel<Option<Tab>>) needs { std.os.Libc, FilesSys, LocaleSys, Collation, Words, std.tasks.Tasks } {
+    let out: Option<Tab> = .None
+    if is_a_folder(path) {
+        let t = Tab.at(path)
+        t.stamp = stamp_of(path)
+        out = try {
+            t.fill(read_folder(text_of(path))?, false, hidden)
+            .Some(move t)
+        } catch { std.os.Errno { .. } => .None }
+    }
+    let _ = to.try_send(move out)
+}
+
+fn show(at: [u8], early: std.sync.Channel<Option<Tab>>, desk: bool, long: std.sync.Channel<Job>, looks: std.sync.Channel<Job>, thumbs: std.sync.Channel<Job>, plays: std.sync.Channel<Job>, nets: std.sync.Channel<Job>, results: std.sync.Channel<Done>, progress: Progress, playing: Progress, watched: Watched) -> u8 needs { ActNeeds, Given, std.sys.Random, std.sys.Stdio } {
+    let (w, h) = (1240.0f32, 780.0f32)
+    let app = App.open(at, w, h)
+    app.desk = desk
+    let sh = ui.Window.open(w, h, if desk { "Opah desktop" } else { "Opah" }, if app.look().dark { .Dark } else { .Light }, if desk { ui.SurfaceMode.FloatingPanel { start_hidden: true } } else { ui.SurfaceMode.Standard { min_w_pt: 760.0, min_h_pt: 420.0 } })
+    defer sh.close()
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("opah: no window could be opened (is there a Wayland or X11 display?)")
+        return 1
+    }
+    app.bare = sh.is_bare()
+    watched.window.store(sh.core.host_handle(), .Release)
+    defer watched.window.store(0, .Release)
+    let ready = try { early.recv()? } catch { std.sync.ChannelClosed => .None }
+    app.begin(move ready)
+    if desk {
+        let Some((all_w, all_h)) = sh.screen() else {
+            std.sys.Stdio.eprintln("opah: no place for a desktop (on Linux it needs X11, or Xwayland on Wayland)")
+            return 1
+        }
+        app.panes[0].tabs[0].grid = true
+        app.fit(all_w, all_h)
+        sh.be_desktop(0.0, 0.0, all_w, all_h)
+        sh.set_visible(true)
+    }
+    for i in ICONS { app.icons.push(sh.upload_image(icon_pixels(i).view_of(), ICON_PIXELS, ICON_PIXELS)) }
+    let scene = ui.Scene.open<Msg>(4096, w, h)
+    sh.run_host(mut scene, mut app, .Watch, |mut a, mut v| { a.fit(v.width(), v.height()); draw_app(a, mut v) }) { mut sh, mut a, move msg, mut cmds =>
+        while results.try_recv() is .Ok(done) { a.done_in.push(done) }
+        a.at = (progress.done_items.load(.Relaxed), progress.total_items.load(.Relaxed), progress.done_bytes.load(.Relaxed), progress.total_bytes.load(.Relaxed))
+        a.act(move msg, mut sh, mut cmds)
+        if a.note != "" && a.note_timed != a.note_until {
+            a.note_timed = a.note_until
+            cmds.after(std.time.millis(6100), .Nudge)
+        }
+        let folders = a.on_screen()
+        watched.folders.with { mut f => f = move folders }
+        if a.fresh { progress.reset() }
+        if a.stop { progress.cancel() }
+        if a.stop_play { playing.cancel() }
+        a.fresh = false
+        a.stop = false
+        a.stop_play = false
+        let work = move a.jobs_out
+        a.jobs_out = []
+        for (lane, j) in move work {
+            let _ = match lane {
+                .Long => long.try_send(move j)
+                .Look => looks.try_send(move j)
+                .Thumb => thumbs.try_send(move j)
+                .Play => plays.try_send(move j)
+                .Net => nets.try_send(move j)
+            }
+        }
+    }
+    0
+}

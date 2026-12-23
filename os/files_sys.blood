@@ -1,0 +1,410 @@
+/// The system calls on files that the standard library does not offer, or offers only for UTF-8 names.
+namespace opah
+
+pub shareable extern service FilesSys {
+    /// Copies inside the kernel, from and to where both files stand; shares the blocks where the file system can.
+    @target(os: "linux") fn copy_range(from: i32, off_from: Option<std.ffi.MutPtr<i64>>, to: i32, off_to: Option<std.ffi.MutPtr<i64>>, len: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range"
+    @target(os: "linux") fn sync_fs(fd: i32) -> i32 fails { std.os.Errno } = "syncfs"
+    @target(os: "linux") fn rename2(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2"
+    @target(os: "linux", os: "macos") fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink"
+    @target(os: "linux", os: "macos") fn readlink(@ptr path: [u8], mut target: [u8]) -> i64 fails { std.os.Errno } = "readlink"
+    @target(os: "linux", os: "macos") fn set_times(dir: i32, @ptr path: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    @target(os: "linux", os: "macos") fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    @target(os: "linux") fn set_attribute(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], size: u64, flags: i32) -> i32 fails { std.os.Errno } = "setxattr"
+    @target(os: "linux") fn remove_attribute(@ptr path: [u8], @ptr name: [u8]) -> i32 fails { std.os.Errno } = "removexattr"
+    /// How large a disk is and how much of it is free.
+    @target(os: "linux", os: "macos") fn disk_room(@ptr path: [u8], mut out: [u64]) -> i32 fails { std.os.Errno } = "statvfs"
+    // What macOS calls otherwise, or has with other arguments.
+    @target(os: "macos") fn mac_sync_all() = "sync"
+    @target(os: "macos") fn mac_rename_with(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np"
+    @target(os: "macos") fn mac_set_attribute(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], size: u64, position: u32, options: i32) -> i32 fails { std.os.Errno } = "setxattr"
+    @target(os: "macos") fn mac_remove_attribute(@ptr path: [u8], @ptr name: [u8], options: i32) -> i32 fails { std.os.Errno } = "removexattr"
+    // The same for Windows. Paths are UTF-16 with a 0 at the end, see [[wide]]. These calls answer 0 when they fail, and `win_last_error` says why.
+    @target(os: "windows") fn win_last_error() -> u32 = "GetLastError"
+    @target(os: "windows") fn win_move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    @target(os: "windows") fn win_make_link(@ptr path: [u16], @ptr target: [u16], flags: u32) -> u8 = "CreateSymbolicLinkW"
+    @target(os: "windows") fn win_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    @target(os: "windows") fn win_set_attributes(@ptr path: [u16], attributes: u32) -> i32 = "SetFileAttributesW"
+    @target(os: "windows") fn win_open(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW"
+    @target(os: "windows") fn win_close(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn win_set_file_time(handle: u64, created: u64, @ptr read: [u64], @ptr written: [u64]) -> i32 = "SetFileTime"
+    @target(os: "windows") fn win_control(handle: u64, code: u32, @ptr given: [u8], given_size: u32, @ptr mut out: [u8], out_size: u32, @ptr mut done: [u32], wait: u64) -> i32 = "DeviceIoControl"
+    @target(os: "windows") fn win_free_space(@ptr path: [u16], @ptr mut free: [u64], @ptr mut size: [u64], @ptr mut all_free: [u64]) -> i32 = "GetDiskFreeSpaceExW"
+    @target(os: "windows") fn win_folder(room: u32, @ptr mut path: [u16]) -> u32 = "GetCurrentDirectoryW"
+    @target(os: "windows") fn win_drives() -> u32 = "GetLogicalDrives"
+    @target(os: "windows") fn win_drive_type(@ptr path: [u16]) -> u32 = "GetDriveTypeW"
+    @target(os: "windows") fn win_volume_name(@ptr path: [u16], @ptr mut name: [u16], room: u32, serial: u64, longest: u64, flags: u64, system: u64, system_room: u32) -> i32 = "GetVolumeInformationW"
+    @target(os: "windows") fn win_open_token(process: u64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken"
+    @target(os: "windows") fn win_token_facts(token: u64, kind: u32, @ptr mut out: [u8], room: u32, @ptr mut size: [u32]) -> i32 = "GetTokenInformation"
+}
+
+/// Text as Windows takes it.
+fn wide_text(text: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(text.len() + 1)
+    let i: u64 = 0
+    while i < text.len() {
+        let (n, size) = decode(text, i)
+        i += size
+        if n < 0x10000 { out.push(n.to_u16()) } else {
+            out.push((0xD800 + ((n - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((n - 0x10000) & 0x3FF)).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+/// A path as Windows takes it. This program writes all paths with "/". Long ones need the prefix that lifts the limit of 260 signs.
+fn wide(path: [u8]) -> Vec<u16> {
+    let p = wide_text(path)
+    for i in 0..p.len() { if p[i] == '/' { p[i] = '\\' } }
+    if p.len() < 240 || p[1] != ':' { return p }
+    let long = wide_text("\\\\?\\")
+    let _ = long.try_pop()
+    for u in p { long.push(u) }
+    long
+}
+
+/// UTF-16 as text, up to the first 0.
+fn narrow(units: [u16]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < units.len() && units[i] != 0 {
+        let n = units[i].to_u32()
+        if n >= 0xD800 && n < 0xDC00 && i + 1 < units.len() && units[i + 1] >= 0xDC00 && units[i + 1] < 0xE000 {
+            n = 0x10000 + ((n - 0xD800) << 10) + (units[i + 1].to_u32() - 0xDC00)
+            i += 1
+        }
+        if out.push_scalar(n) == 0 { let _ = out.push_scalar(0xFFFD) }
+        i += 1
+    }
+    text_of(out)
+}
+
+/// A path of Windows with "/" between its parts, as this program has them.
+pub fn plain_path(path: str) -> str { if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() } }
+
+/// A path for a program of the system.
+pub fn native_path(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
+
+/// What an error of Windows is called elsewhere.
+fn win_code(error: u32) -> i32 {
+    match error {
+        2 | 3 | 123 | 161 => std.os.ENOENT
+        5 | 32 | 33 | 1314 => std.os.EACCES
+        17 => std.os.EXDEV
+        80 | 183 => std.os.EEXIST
+        39 | 112 => std.os.ENOSPC
+        145 => std.os.ENOTEMPTY
+        _ => std.os.EIO
+    }
+}
+
+fn win_done(ok: bool) needs { FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Windows { if !ok { fail std.os.Errno { code: win_code(FilesSys.win_last_error()) } } }
+}
+
+const NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Opens a file, folder or link of Windows itself, not what it leads to.
+fn win_open_item(path: [u8], access: u32) -> u64 needs { FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let h = FilesSys.win_open(wide(path).view_of(), access, 7, 0, 3, 0x02200000, 0)
+        win_done(h != NO_HANDLE)?
+        h
+    } else { fail std.os.Errno { code: std.os.ENOSYS } }
+}
+
+/// Copies up to `len` bytes inside the kernel; -1 where that is not to be had.
+pub fn kernel_copy(from: i32, to: i32, len: u64) -> i64 needs { FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Linux { return FilesSys.copy_range(from, .None, to, .None, len, 0)? }
+    -1
+}
+
+/// Waits until what was written to a disk is on it. Windows does so by itself within seconds, and offers nothing else to a plain user.
+pub fn sync_folder_disk(fd: i32) needs { FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Linux { let _ = FilesSys.sync_fs(fd)? }
+    if std.os.target() is .MacOs { FilesSys.mac_sync_all() }
+}
+
+/// Makes a link at `path` that leads to `target`.
+pub fn make_link(target: [u8], path: [u8]) needs { std.os.Libc, FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let whole = if is_absolute(target) { bytes_of(target) } else { child_path(parent_of(path), text_of(target)) }
+        let to_folder = if look_at(whole) is .Some(s) { is_folder(s) } else { false }
+        // (2: also without administrator rights, where Windows is set to allow it)
+        win_done({ FilesSys.win_make_link(wide(path).view_of(), wide(target).view_of(), if to_folder { 3 } else { 2 }) } != 0)?
+        return
+    }
+    let _ = FilesSys.symlink(c_path(target), c_path(path))?
+}
+
+/// Sets when an item was read and written: seconds and nanoseconds of each. `itself`: of a link, not of what it leads to.
+pub fn set_item_times(path: [u8], times: [i64], itself: bool) needs { FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let h = win_open_item(path, 0x100)?
+        let ok = {
+            let ok = FilesSys.win_set_file_time(h, 0, [win_time(times[0], times[1])], [win_time(times[2], times[3])]) != 0
+            let _ = FilesSys.win_close(h)
+            ok
+        }
+        return win_done(ok)?
+    }
+    let _ = FilesSys.set_times(std.os.AT_FDCWD, c_path(path), times, if itself { std.os.AT_SYMLINK_NOFOLLOW } else { 0 })?
+}
+
+/// Tenths of microseconds since 1601.
+fn win_time(seconds: i64, nanos: i64) -> u64 { ((seconds + 11644473600) * 10000000 + nanos / 100).to_u64() }
+
+/// Sets the permissions. Windows has only one of them here: whether the item may be written.
+pub fn set_mode(path: [u8], mode: u32) needs { FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if mode & 0o200 != 0 { return }
+        return {
+            let p = wide(path)
+            let now = FilesSys.win_attributes(p.view_of())
+            if now != 0xFFFFFFFF { win_done(FilesSys.win_set_attributes(p.view_of(), now | 1) != 0)? }
+        }
+    }
+    let _ = FilesSys.chmod(c_path(path), mode)?
+}
+
+/// Keeps a word with a file, or takes it away when `value` is empty. Windows has no place for it.
+pub fn set_note(path: [u8], name: str, value: str) needs { FilesSys } {
+    if std.os.target() is .Linux { if value == "" { let _ = try FilesSys.remove_attribute(c_path(path), c_path(name)) } else { let _ = try FilesSys.set_attribute(c_path(path), c_path(name), value, value.len(), 0) } }
+    if std.os.target() is .MacOs { { if value == "" { let _ = try FilesSys.mac_remove_attribute(c_path(path), c_path(name), 0) } else { let _ = try FilesSys.mac_set_attribute(c_path(path), c_path(name), value, value.len(), 0, 0) } } }
+}
+
+/// The folder the program was started in.
+pub fn folder_here() -> str needs { std.sys.Env, FilesSys } {
+    if std.os.target() is .Windows {
+        let units: Vec<u16> = Vec.filled(4096, 0u16)
+        let _ = FilesSys.win_folder(4096, mut units.view_of_mut())
+        return plain_path(narrow(units.view_of()))
+    }
+    std.sys.Env.var("PWD") ?? "/"
+}
+
+/// The disks of Windows: "C:/" and its name.
+fn win_volumes() -> Vec<(str, str)> needs { FilesSys } {
+    let out: Vec<(str, str)> = []
+    if std.os.target() is .Windows {
+        let all = FilesSys.win_drives()
+        // (no answer: ask for each letter)
+        if all == 0 { all = 0x3FFFFFF }
+        for k in 0..26u32 { if all >> k & 1 != 0 {
+            let sign = text_of([('A' + k.to_u8())])
+            let p = wide("$sign:/")
+            let kind = FilesSys.win_drive_type(p.view_of())
+            // (asking a drive without a disk in it would wait or show a window)
+            if kind < 2 { continue }
+            let name: Vec<u16> = Vec.filled(261, 0u16)
+            let known = kind != 4 && FilesSys.win_volume_name(p.view_of(), mut name.view_of_mut(), 261, 0, 0, 0, 0, 0) != 0
+            let label = if known { narrow(name.view_of()) } else { "" }
+            out.push((if label == "" { "$sign:" } else { "$label ($sign:)" }, "$sign:/"))
+        } }
+    }
+    out
+}
+
+/// Free bytes and all bytes of the disk a path is on.
+pub fn room_on(path: [u8]) -> Option<(u64, u64)> needs { FilesSys } {
+    if std.os.target() is .Windows {
+        let (free, size, all) = ([0u64], [0u64], [0u64])
+        let ok = FilesSys.win_free_space(wide(path).view_of(), mut free, mut size, mut all) != 0
+        return if ok { .Some((free[0], size[0])) } else { .None }
+    }
+    let b: [u64; 32] = [0u64; 32]
+    let fine = try { FilesSys.disk_room(c_path(path), mut b)?; true } catch { std.os.Errno { .. } => false }
+    if !fine { return .None }
+    // (macOS counts blocks in half words)
+    if std.os.target() is .MacOs { return .Some(((b[3] & 4294967295) * b[1], (b[2] & 4294967295) * b[1])) }
+    .Some((b[4] * b[1], b[2] * b[1]))
+}
+
+/// Whether a path starts at a root: "/", or "C:/" and "//server" on Windows.
+pub fn is_absolute(path: [u8]) -> bool {
+    if path.len() > 0 && (path[0] == '/' || path[0] == '\\' && std.os.target() is .Windows) { return true }
+    std.os.target() is .Windows && path.len() > 1 && path[1] == ':'
+}
+
+/// An absolute path without "." and doubled slashes. With `up`, ".." goes too: that is how people read a path, but where a link comes before
+/// the ".." the system goes elsewhere, so only the window uses it and no command that changes files.
+pub fn tidy_path(path: [u8], up: bool) -> std.bytes.Bytes {
+    let top = top_len(path)
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    out.push_bytes(path[0..top])
+    let i = top
+    while i < path.len() {
+        let end = std.bytes.find_byte(path, i, path.len(), '/')
+        let part = path[i..end]
+        if part.len() == 0 || part == b"." {
+        } else if up && part == b".." {
+            while out.len() > top && out.view_of()[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            if out.len() > top { out.truncate(out.len() - 1) }
+        } else {
+            if out.len() > top { out.push_byte('/') }
+            out.push_bytes(part)
+        }
+        i = end + 1
+    }
+    out
+}
+
+/// How much of a path is its root, which no step up goes over.
+pub fn top_len(path: [u8]) -> u64 {
+    if std.os.target() is .Windows && path.len() > 1 {
+        if path[1] == ':' { return std.num.min(path.len(), 3) }
+        if path[0] == '/' && path[1] == '/' {
+            let n = std.bytes.find_byte(path, 2, path.len(), '/')
+            return if n < path.len() { std.bytes.find_byte(path, n + 1, path.len(), '/') } else { n }
+        }
+    }
+    if path.len() > 0 && path[0] == '/' { 1 } else { 0 }
+}
+
+/// A path as the system takes it, a 0 at its end.
+pub fn c_path(path: [u8]) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(path.len() + 1)
+    p.push_bytes(path)
+    p.push_byte(0)
+    p
+}
+
+pub fn read_link(path: [u8]) -> std.bytes.Bytes needs { FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Windows { return win_read_link(path)? }
+    let target: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = FilesSys.readlink(c_path(path), mut target.view_of_mut())?
+    target.truncate(n.to_u64())
+    std.bytes.Bytes.from_vec(move target)
+}
+
+fn win_read_link(path: [u8]) -> std.bytes.Bytes needs { FilesSys } fails { std.os.Errno } {
+    let data: Vec<u8> = Vec.filled(16384, 0u8)
+    let h = win_open_item(path, 0)?
+    let ok = false
+    if std.os.target() is .Windows {
+        let done = [0u32]
+        ok = FilesSys.win_control(h, 0x900A8, [0u8], 0, mut data.view_of_mut(), 16384, mut done, 0) != 0
+        let _ = FilesSys.win_close(h)
+    }
+    win_done(ok)?
+    // (a symbolic link has four bytes more in its head than a junction)
+    let is_link = data[0] == 0x0C
+    if !is_link && data[0] != 3 { fail std.os.Errno { code: std.os.EINVAL } }
+    let start = half_at(data, 12) + (if is_link { 20 } else { 16 })
+    let units: Vec<u16> = []
+    for k in 0..half_at(data, 14) / 2 { units.push(half_at(data, start + k * 2).to_u16()) }
+    bytes_of(plain_path(narrow(units.view_of())))
+}
+
+fn half_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+
+/// Renames without replacing anything: fails with EEXIST where `to` is taken.
+pub fn rename_new(from: [u8], to: [u8]) needs { FilesSys } fails { std.os.Errno } { rename_with(from, to, false)? }
+
+/// Renames; a file at `to` is replaced in one step.
+pub fn rename_over(from: [u8], to: [u8]) needs { FilesSys } fails { std.os.Errno } { rename_with(from, to, true)? }
+
+fn rename_with(from: [u8], to: [u8], over: bool) needs { FilesSys } fails { std.os.Errno } {
+    if std.os.target() is .Linux { let _ = FilesSys.rename2(std.os.AT_FDCWD, c_path(from), std.os.AT_FDCWD, c_path(to), if over { 0 } else { 1 })? }
+    if std.os.target() is .MacOs { let _ = FilesSys.mac_rename_with(std.os.AT_FDCWD, c_path(from), std.os.AT_FDCWD, c_path(to), if over { 0 } else { 4 })? }
+    if std.os.target() is .Windows {
+        let there = wide(to)
+        if FilesSys.win_move_file(wide(from).view_of(), there.view_of(), if over { 1 } else { 0 }) != 0 { return }
+        let code = win_code(FilesSys.win_last_error())
+        // (Windows says "access denied" for a folder that stands there)
+        let now = FilesSys.win_attributes(there.view_of())
+        fail std.os.Errno { code: if over && now != 0xFFFFFFFF && now & 0x10 != 0 { std.os.EISDIR } else { code } }
+    }
+}
+
+/// What the disk knows about the item of `dir` named by `names[at..at + len]`, a link not followed.
+/// Linux answers with `statx`; the other systems with `fstatat`, put in the same shape.
+pub fn stat_in(dir: std.os.DirFd, names: std.bytes.Bytes, at: u64, len: u64, mask: u32, mut stx: std.os.StatxBuf) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Linux { dir.statx_in(names, at, len, STAT_FLAGS, mask, mut stx)? } else {
+        let st = std.sys.zero_stat()
+        dir.fstatat_in(names, at, len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+        in_statx_shape(st, mut stx)
+    }
+}
+
+/// What the disk knows about an open folder.
+pub fn stat_folder(dir: std.os.DirFd, mask: u32, mut stx: std.os.StatxBuf) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Linux { dir.statx_self(mask, mut stx)? } else if std.os.target() is .Windows {
+        let st = std.sys.zero_stat()
+        std.sys.win_fstat(dir.borrow_dir().raw_fd(), mut st)?
+        in_statx_shape(st, mut stx)
+    } else { in_statx_shape(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?, mut stx) }
+}
+
+/// What the disk knows about an open file.
+pub fn stat_open(fd: std.os.Fd, mut stx: std.os.StatxBuf) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let at = std.os.DirFd.from_raw(fd.borrow().raw_fd())
+        defer let_go(move at)
+        at.statx_self(WALK_MASK, mut stx)?
+    } else { in_statx_shape(fd.borrow().fstat()?, mut stx) }
+}
+
+fn in_statx_shape(st: std.sys.CStat, mut stx: std.os.StatxBuf) {
+    let device = std.sys.stat_dev(st)
+    let written = std.sys.stat_mtime(st)
+    let size = std.sys.stat_size(st)
+    let blocks = std.sys.stat_blocks(st)
+    stx.mode = std.sys.stat_mode(st)
+    stx.ino = std.sys.stat_ino(st)
+    stx.nlink = std.sys.stat_nlink(st).to_u32()
+    stx.size = if size > 0 { size.to_u64() } else { 0 }
+    stx.blocks = if blocks > 0 { blocks.to_u64() } else { 0 }
+    stx.dev_major = (device >> 32).to_u32()
+    stx.dev_minor = (device & 0xFFFFFFFF).to_u32()
+    stx.mtime_sec = written.sec
+    stx.mtime_nsec = written.nsec.to_u32()
+    stx.mask = 0x7FF
+    // (UF_HIDDEN of macOS)
+    stx.attributes = if std.os.target() is .MacOs && std.sys.stat_flags(st) & 0x8000 != 0 { 2 } else { 0 }
+    if std.sys.stat_birth(st) is .Some(born) {
+        stx.mask = 0xFFF
+        stx.btime_sec = born.sec
+        stx.btime_nsec = born.nsec.to_u32()
+    }
+}
+
+/// What stands at a path, a link not followed.
+pub fn look_at(path: [u8]) -> Option<std.os.StatxBuf> needs { std.os.Libc } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer let_go(move cwd)
+    let stx = std.os.zero_statx()
+    let p = c_path(path)
+    let known = try { stat_in(cwd, p, 0, path.len(), WALK_MASK, mut stx)?; true } catch { std.os.Errno { .. } => false }
+    if known { .Some(stx) } else { .None }
+}
+
+pub fn is_folder(s: std.os.StatxBuf) -> bool { s.mode.to_u32() & S_IFMT == 0x4000 }
+pub fn is_symlink(s: std.os.StatxBuf) -> bool { s.mode.to_u32() & S_IFMT == 0xA000 }
+pub fn is_regular(s: std.os.StatxBuf) -> bool { s.mode.to_u32() & S_IFMT == 0x8000 }
+
+/// The last part of a path.
+pub fn leaf_of(path: [u8]) -> [u8] {
+    let i = path.len()
+    while i > 0 && path[i - 1] != '/' { i -= 1 }
+    path[i..path.len()]
+}
+
+/// The folder an absolute path lies in ("/" or "C:/" for a top one).
+pub fn parent_of(path: [u8]) -> [u8] {
+    let i = path.len()
+    while i > 0 && path[i - 1] != '/' { i -= 1 }
+    path[0..(if i > top_len(path) { i - 1 } else { i })]
+}
+
+/// Whether `path` is `folder` or lies in it.
+pub fn lies_in(path: [u8], folder: [u8]) -> bool {
+    path.len() >= folder.len() && path[0..folder.len()] == folder && (path.len() == folder.len() || path[folder.len()] == '/' || folder.len() > 0 && folder[folder.len() - 1] == '/')
+}
+
+/// The code of what was stopped by the user.
+pub const ECANCELED: i32 = 125
+
+pub fn same_path(a: [u8], b: [u8]) -> bool { a == b }

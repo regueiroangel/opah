@@ -1,0 +1,179 @@
+/// Files turned into another kind beside the old ones. The old ones stay.
+namespace opah
+
+/// The kinds a file can become, by its extension.
+pub fn conversions_of(ext: str) -> Vec<str> {
+    let all: Vec<str> = match media_kind(ext) {
+        .Picture => ["png", "jpg", "webp", "jxl", "avif", "gif", "bmp", "tiff", "ico", "pdf"]
+        .Vector => ["png", "jpg", "webp", "pdf"]
+        .Film => ["mp4", "webm", "mkv", "gif", "mp3", "m4a", "wav"]
+        .Sound => ["mp3", "m4a", "ogg", "opus", "flac", "wav"]
+        .Office => ["pdf", "odt", "docx", "html", "txt", "png"]
+        .Pdf => ["png", "jpg", "txt"]
+        .Font | .Comic | .Other => []
+        .Text => match ext {
+            "md" | "txt" | "html" | "htm" => ["pdf", "docx", "odt"]
+            "csv" => ["xlsx", "ods", "pdf"]
+            _ => []
+        }
+    }
+    if ext == "xls" || ext == "xlsx" || ext == "ods" { all = ["pdf", "xlsx", "ods", "csv", "html"] }
+    if ext == "ppt" || ext == "pptx" || ext == "odp" { all = ["pdf", "pptx", "odp", "png"] }
+    let same = if ext == "jpeg" { "jpg" } else if ext == "tif" { "tiff" } else { ext }
+    let out: Vec<str> = []
+    for a in all { if a != same { out.push(a.clone()) } }
+    out
+}
+
+/// The kinds all of the files can become.
+pub fn conversions_of_all(paths: [std.bytes.Bytes]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..paths.len {
+        let some = conversions_of(ext_of(paths[i]))
+        if i == 0 { out = some } else { out.retain({ e => is_one_of(some, e) }) }
+    }
+    out
+}
+
+/// Turns each file into a `to` in its folder, under a free name.
+pub fn convert_all(paths: [std.bytes.Bytes], to: str, progress: Progress) -> Outcome needs { MediaNeeds } {
+    let out = Outcome.new()
+    progress.expect(paths.len, 0)
+    for p in paths {
+        if progress.cancelled() { out.cancelled = true; break }
+        let leaf = leaf_of(p)
+        let stem = bytes_of(leaf[0..name_end(leaf)])
+        let folder = bytes_of(parent_of(p))
+        let hold = child_path(folder, ".opah-${std.text.fmt_hex_u64(std.perf.now_ns(), 0)}.$to")
+        let fault = convert_one(p, to, hold)
+        if fault == "" {
+            let n: u64 = 0
+            loop {
+                let name = if n == 0 { "${text_of(stem)}.$to" } else { "${text_of(stem)} (${n + 1}).$to" }
+                let at = child_path(folder, name)
+                let code = try { rename_new(hold, at)?; 0 } catch { std.os.Errno { code } => code }
+                if code == 0 {
+                    out.done.push(Moved { from: p.clone(), to: at })
+                    break
+                }
+                if code != std.os.EEXIST { fault = std.os.Errno.message(std.os.Errno { code }); break }
+                n += 1
+            }
+        }
+        if fault != "" {
+            let _ = try std.os.unlink_bytes(hold)
+            out.failures.push(Failure { path: p.clone(), code: std.os.EIO, why: fault })
+        }
+        progress.add(1, 0)
+    }
+    out
+}
+
+fn name_end(leaf: [u8]) -> u64 {
+    let at = ext_at(leaf)
+    if at == leaf.len || at == 0 { leaf.len } else { at - 1 }
+}
+
+/// "" when `to_path` was written, or why it was not.
+fn convert_one(path: [u8], to: str, to_path: [u8]) -> str needs { MediaNeeds } {
+    let (from, out) = (text_of(path), text_of(to_path))
+    let ext = ext_of(path)
+    match media_kind(ext) {
+        .Picture | .Vector => {
+            // (between the plain kinds no other program is needed)
+            if is_one_of(OWN_PICTURES, ext) && ext != "gif" && ext != "webp" && (to == "png" || to == "jpg" || to == "bmp") {
+                if own_convert(path, to, to_path) { return "" }
+            }
+            // (a drawing has no size of its own: it is drawn large)
+            if media_kind(ext) == .Vector && to != "pdf" { if drawn_convert(path, to, to_path) { return "" } }
+            if to == "jxl" || to == "avif" {
+                let rest: Vec<str> = if to == "jxl" { ["-c:v", "libjxl", "-distance", "1.0"] } else { ["-c:v", "libaom-av1", "-still-picture", "1", "-crf", "23", "-cpu-used", "6"] }
+                let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-i", "$from", "-frames:v", "1"]
+                add_all(mut args, rest)
+                args.push("$out")
+                if run_quietly("ffmpeg", args, 300) == "" { return "" }
+            }
+            let args: Vec<str> = if media_kind(ext) == .Vector { ["-background", "none", "-density", "192"] } else { [] }
+            args.push(if ext == "gif" && to != "webp" || ext == "ico" || ext == "psd" { "$from[0]" } else { "$from" })
+            args.push("-auto-orient")
+            if to == "jpg" || to == "pdf" { add_all(mut args, ["-background", "white", "-alpha", "remove", "-alpha", "off"]) }
+            if to == "jpg" || to == "webp" { add_all(mut args, ["-quality", "90"]) }
+            if to == "ico" { add_all(mut args, ["-resize", "256x256>"]) }
+            args.push("$to:$out")
+            run_quietly("magick", args, 300)
+        }
+        .Film | .Sound => {
+            let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-i", "$from"]
+            add_all(mut args, match to {
+                "mp4" => ["-c:v", "libx264", "-crf", "20", "-preset", "medium", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+                "webm" => ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-c:a", "libopus", "-b:a", "128k"]
+                "mkv" => ["-map", "0", "-c", "copy"]
+                "gif" => ["-vf", "fps=12,scale='min(640,iw)':-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0"]
+                "mp3" => ["-vn", "-c:a", "libmp3lame", "-q:a", "2"]
+                "m4a" => ["-vn", "-c:a", "aac", "-b:a", "192k"]
+                "ogg" | "opus" => ["-vn", "-c:a", "libopus", "-b:a", "128k"]
+                "flac" => ["-vn", "-c:a", "flac"]
+                _ => ["-vn", "-c:a", "pcm_s16le"]
+            })
+            args.push("$out")
+            run_quietly("ffmpeg", args, 14400)
+        }
+        .Pdf => match to {
+            "txt" => run_quietly("pdftotext", ["-layout", "$from", "$out"], 120)
+            _ => {
+                let kind = if to == "png" { "-png" } else { "-jpeg" }
+                // (it puts the ending there itself)
+                let stem = out[0..out.len() - to.len() - 1].clone()
+                let fault = run_quietly("pdftocairo", ["$kind", "-singlefile", "-r", "150", "$from", "$stem"], 120)
+                // (a page of metres is too large at 150 points an inch)
+                if fault != "" { fault = run_quietly("pdftocairo", ["$kind", "-singlefile", "-scale-to", "4096", "$from", "$stem"], 120) }
+                if fault == "" && to == "jpg" { if (try rename_over(bytes_of("$stem.jpg"), to_path)) is .Err(_) { return "pdftocairo could not do it" } }
+                fault
+            }
+        }
+        _ => {
+            let work = "${out}.d"
+            if (try std.os.mkdir_all(work)) is .Err(e) { return std.os.Errno.message(e) }
+            // (a profile of its own: an open LibreOffice would take the job and answer at once. Without the session bus: it waits
+            // 25 seconds for each service that does not answer)
+            let fault = run_quietly("env", ["DBUS_SESSION_BUS_ADDRESS=disabled:", "soffice", "-env:UserInstallation=file://$work/profile", "--headless", "--convert-to", if to == "txt" { "txt:Text (encoded):UTF8" } else { "$to" }, "--outdir", "$work/out", "$from"], 300)
+            if fault == "" {
+                fault = "LibreOffice could not do it"
+                let names = try { std.sys.Fs.list("$work/out")? } catch { std.sys.IoError { .. } => [] }
+                for n in names { if (try rename_over(bytes_of("$work/out/${n.name}"), to_path)) is .Ok(_) { fault = "" } }
+            }
+            let left = Outcome.new()
+            remove_one(bytes_of(work), Progress.new(), mut left)
+            fault
+        }
+    }
+}
+
+fn own_convert(path: [u8], to: str, to_path: [u8]) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let b = own_picture(path, 16384) ?? return false
+    written_as(b, to, to_path)
+}
+
+fn drawn_convert(path: [u8], to: str, to_path: [u8]) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let b = vector_picture(path, 1024) ?? return false
+    if to != "webp" { return written_as(b, to, to_path) }
+    let hold = "${text_of(to_path)}.png"
+    if !written_as(b, "png", bytes_of(hold)) { return false }
+    let fine = run_quietly("magick", ["$hold", "webp:${text_of(to_path)}"], 60) == ""
+    let _ = try std.os.unlink_bytes(bytes_of(hold))
+    fine
+}
+
+fn written_as(b: Bitmap, to: str, to_path: [u8]) -> bool needs { std.sys.Fs } {
+    let img = image.Image { w: b.w.to_u32(), h: b.h.to_u32(), pixels: b.rgba.clone() }
+    let data = try {
+        match to {
+            "png" => image.png_encode(img)?
+            "bmp" => image.bmp_encode(img)?
+            _ => image.jpeg_encode(image.flatten_rgba(img, 0xFFFFFF)?, 92)?
+        }
+    } catch { _e => return false }
+    (try std.sys.Fs.write(text_of(to_path), data)) is .Ok(_)
+}
+
+fn add_all(mut args: Vec<str>, more: Vec<str>) { for m in more { args.push(m.clone()) } }

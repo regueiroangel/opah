@@ -1,0 +1,303 @@
+/// LZMA and LZMA2, as 7z archives hold them.
+namespace opah
+
+const LZMA_IS_MATCH: u64 = 0
+const LZMA_IS_REP: u64 = 192
+const LZMA_REP_G0: u64 = 204
+const LZMA_REP_G1: u64 = 216
+const LZMA_REP_G2: u64 = 228
+const LZMA_REP0_LONG: u64 = 240
+const LZMA_SLOT: u64 = 432
+const LZMA_SPECIAL: u64 = 688
+const LZMA_ALIGN: u64 = 816
+const LZMA_LEN: u64 = 832
+const LZMA_REP_LEN: u64 = 1346
+const LZMA_LITERAL: u64 = 1860
+
+@derive(Copy)
+struct LzmaRange { range: u32, code: u32, at: u64 }
+
+struct LzmaState { chances: Vec<u16>, state: u64, rep0: u64, rep1: u64, rep2: u64, rep3: u64, lc: u64, lp: u64, pb: u64, ended: bool }
+
+/// The first byte of the properties holds lc, lp and pb.
+fn LzmaState.new(prop: u8) -> LzmaState fails { ArchiveFault } {
+    let p = prop.to_u64()
+    if p >= 225 { fail ArchiveFault.NotRead }
+    let lc = p % 9
+    let lp = p / 9 % 5
+    LzmaState { chances: Vec.filled(LZMA_LITERAL + (768u64 << (lc + lp)), 1024u16), state: 0, rep0: 0, rep1: 0, rep2: 0, rep3: 0, lc, lp, pb: p / 45, ended: false }
+}
+
+fn LzmaState.reset(mut s: LzmaState) {
+    std.slice.fill(mut s.chances.view_of_mut(), 1024u16)
+    s.state = 0
+    s.rep0 = 0
+    s.rep1 = 0
+    s.rep2 = 0
+    s.rep3 = 0
+}
+
+@inline
+@overflow(wrap)
+fn LzmaRange.next_byte(mut r: LzmaRange, src: [u8]) {
+    r.range = r.range << 8
+    r.code = (r.code << 8) | (if r.at < src.len { src[r.at].to_u32() } else { 0 })
+    r.at += 1
+}
+
+@inline
+@overflow(wrap)
+fn LzmaRange.bit(mut r: LzmaRange, src: [u8], mut p: [u16], i: u64) -> u64 {
+    let chance = p[i].to_u32()
+    let bound = (r.range >> 11) * chance
+    let bit: u64 = 0
+    if r.code < bound {
+        r.range = bound
+        p[i] = (chance + ((2048 - chance) >> 5)).to_u16()
+    } else {
+        r.range -= bound
+        r.code -= bound
+        p[i] = (chance - (chance >> 5)).to_u16()
+        bit = 1
+    }
+    if r.range < 0x1000000 { r.next_byte(src) }
+    bit
+}
+
+@inline
+@overflow(wrap)
+fn LzmaRange.tree(mut r: LzmaRange, src: [u8], mut p: [u16], base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    let i: u64 = 0
+    while i < bits {
+        m = (m << 1) | r.bit(src, mut p, base + m)
+        i += 1
+    }
+    m - (1u64 << bits)
+}
+
+@inline
+@overflow(wrap)
+fn LzmaRange.reverse_tree(mut r: LzmaRange, src: [u8], mut p: [u16], base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < bits {
+        let bit = r.bit(src, mut p, base + m)
+        m = (m << 1) | bit
+        v |= bit << i
+        i += 1
+    }
+    v
+}
+
+@inline
+@overflow(wrap)
+fn LzmaRange.direct(mut r: LzmaRange, src: [u8], bits: u64) -> u64 {
+    let v: u64 = 0
+    let i = bits
+    while i > 0 {
+        r.range = r.range >> 1
+        v = v << 1
+        if r.code >= r.range {
+            r.code -= r.range
+            v |= 1
+        }
+        if r.range < 0x1000000 { r.next_byte(src) }
+        i -= 1
+    }
+    v
+}
+
+@overflow(wrap)
+fn LzmaRange.length(mut r: LzmaRange, src: [u8], mut p: [u16], base: u64, pos_state: u64) -> u64 {
+    if r.bit(src, mut p, base) == 0 { return 2 + r.tree(src, mut p, base + 2 + pos_state * 8, 3) }
+    if r.bit(src, mut p, base + 1) == 0 { return 10 + r.tree(src, mut p, base + 130 + pos_state * 8, 3) }
+    18 + r.tree(src, mut p, base + 258, 8)
+}
+
+fn LzmaRange.new(src: [u8], at: u64) -> LzmaRange fails { ArchiveFault } {
+    if at + 5 > src.len || src[at] != 0 { fail ArchiveFault.NotRead }
+    LzmaRange { range: 0xffffffff, code: std.bytes.load_u32_be(src, at + 1), at: at + 5 }
+}
+
+/// Unpacks up to index `stop` of the window; a run may end beyond it, but not beyond `goal`. `start` is where the dictionary starts.
+@overflow(wrap)
+fn LzmaState.run(mut s: LzmaState, src: [u8], mut range: LzmaRange, mut w: Window, start: u64, stop: u64, goal: u64) fails { ArchiveFault } {
+    let r = range
+    let at = w.at
+    let dict = w.dict
+    let gone = w.gone
+    let pos_mask = (1u64 << s.pb) - 1
+    let lit_mask = (1u64 << s.lp) - 1
+    let lc = s.lc
+    let state = s.state
+    let rep0 = s.rep0
+    let rep1 = s.rep1
+    let rep2 = s.rep2
+    let rep3 = s.rep3
+    let b: [u8] = w.buf.view_of_mut()
+    let p: [u16] = s.chances.view_of_mut()
+    while at < stop {
+        let place = gone + at - start
+        let pos_state = place & pos_mask
+        if r.bit(src, mut p, LZMA_IS_MATCH + state * 16 + pos_state) == 0 {
+            let before = if place == 0 { 0u64 } else { b[at - 1].to_u64() }
+            let base = LZMA_LITERAL + (((place & lit_mask) << lc) + (before >> (8 - lc))) * 768
+            let sym: u64 = 1
+            if state >= 7 {
+                if rep0 >= at { fail ArchiveFault.NotRead }
+                let like = b[at - rep0 - 1].to_u64()
+                let same: u64 = 256
+                while sym < 256 {
+                    like = like << 1
+                    let want = like & same
+                    let bit = r.bit(src, mut p, base + same + want + sym)
+                    sym = (sym << 1) | bit
+                    same = if bit == 0 { same & ~want } else { same & want }
+                }
+            } else {
+                while sym < 256 { sym = (sym << 1) | r.bit(src, mut p, base + sym) }
+            }
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            b[at] = sym.to_u8()
+            at += 1
+            continue
+        }
+        let len: u64 = 1
+        if r.bit(src, mut p, LZMA_IS_REP + state) == 0 {
+            state = if state < 7 { 7 } else { 10 }
+            len = r.length(src, mut p, LZMA_LEN, pos_state)
+            let slot = r.tree(src, mut p, LZMA_SLOT + (if len > 5 { 3 } else { len - 2 }) * 64, 6)
+            let dist = slot
+            if slot >= 4 {
+                let bits = (slot >> 1) - 1
+                dist = (2 | (slot & 1)) << bits
+                if slot < 14 {
+                    dist += r.reverse_tree(src, mut p, LZMA_SPECIAL + dist - slot, bits)
+                } else {
+                    dist += r.direct(src, bits - 4) << 4
+                    dist += r.reverse_tree(src, mut p, LZMA_ALIGN, 4)
+                }
+            }
+            rep3 = rep2
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = dist
+            if dist == 0xffffffff {
+                s.ended = true
+                break
+            }
+        } else if r.bit(src, mut p, LZMA_REP_G0 + state) == 0 {
+            if r.bit(src, mut p, LZMA_REP0_LONG + state * 16 + pos_state) == 0 {
+                state = if state < 7 { 9 } else { 11 }
+            } else {
+                state = if state < 7 { 8 } else { 11 }
+                len = r.length(src, mut p, LZMA_REP_LEN, pos_state)
+            }
+        } else {
+            let dist = rep1
+            if r.bit(src, mut p, LZMA_REP_G1 + state) != 0 {
+                if r.bit(src, mut p, LZMA_REP_G2 + state) == 0 {
+                    dist = rep2
+                } else {
+                    dist = rep3
+                    rep3 = rep2
+                }
+                rep2 = rep1
+            }
+            rep1 = rep0
+            rep0 = dist
+            state = if state < 7 { 8 } else { 11 }
+            len = r.length(src, mut p, LZMA_REP_LEN, pos_state)
+        }
+        if rep0 >= at || rep0 >= dict || rep0 >= gone + at - start || len > goal - at { fail ArchiveFault.NotRead }
+        copy_back(mut b, at, rep0 + 1, len)
+        at += len
+    }
+    // (the decoder reads five bytes ahead)
+    if r.at > src.len { fail ArchiveFault.NotRead }
+    range = r
+    w.at = at
+    s.state = state
+    s.rep0 = rep0
+    s.rep1 = rep1
+    s.rep2 = rep2
+    s.rep3 = rep3
+}
+
+/// Unpacks `size` bytes of plain LZMA. `props` are the five bytes 7z keeps: lc, lp and pb, and the size of the dictionary.
+pub fn unpack_lzma(src: [u8], props: [u8], size: u64, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    if props.len < 5 { fail ArchiveFault.NotRead }
+    let dict = std.num.max<u64>(std.bytes.load_u32_le(props, 1).to_u64(), 4096)
+    if dict > MOST_DICTIONARY { fail ArchiveFault.TooLarge }
+    let s = LzmaState.new(props[0])?
+    let w = Window.new(dict, 0, size)
+    let r = LzmaRange.new(src, 0)?
+    while w.position() < size && !s.ended {
+        w.make_room()
+        let goal = size - w.gone
+        s.run(src, mut r, mut w, 0, std.num.min<u64>(goal, w.end()), goal)?
+        if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+    }
+    if w.position() != size { fail ArchiveFault.NotRead }
+}
+
+/// `prop` is the one byte that tells the size of the dictionary.
+pub fn unpack_lzma2(src: [u8], prop: u8, size: u64, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    if prop > 40 { fail ArchiveFault.NotRead }
+    let p = prop.to_u64()
+    let dict = if p == 40 { 0xffffffffu64 } else { (2 | (p & 1)) << (p / 2 + 11) }
+    if std.num.min<u64>(dict, size) > MOST_DICTIONARY { fail ArchiveFault.TooLarge }
+    let w = Window.new(dict, 0, size)
+    let s = LzmaState.new(0)?
+    let start: u64 = 0
+    let at: u64 = 0
+    loop {
+        if at >= src.len { fail ArchiveFault.NotRead }
+        let control = src[at].to_u64()
+        at += 1
+        if control == 0 { break }
+        w.make_room()
+        if at + 5 > src.len + 1 { fail ArchiveFault.NotRead }
+        if control == 1 || control >= 0xe0 { start = w.position() }
+        if control < 0x80 {
+            if control > 2 { fail ArchiveFault.NotRead }
+            let left = std.bytes.load_u16_be(src, at).to_u64() + 1
+            at += 2
+            if left > src.len - at || w.position() + left > size { fail ArchiveFault.NotRead }
+            while left > 0 {
+                w.make_room()
+                let n = std.num.min<u64>(left, w.end() - w.at)
+                w.put(src[at..at + n])
+                at += n
+                left -= n
+                if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+            }
+            continue
+        }
+        let plain = ((control & 31) << 16) + std.bytes.load_u16_be(src, at).to_u64() + 1
+        let packed = std.bytes.load_u16_be(src, at + 2).to_u64() + 1
+        at += 4
+        if control >= 0xc0 {
+            if at >= src.len { fail ArchiveFault.NotRead }
+            s = LzmaState.new(src[at])?
+            at += 1
+        } else if control >= 0xa0 {
+            s.reset()
+        }
+        if packed > src.len - at || w.position() + plain > size { fail ArchiveFault.NotRead }
+        let piece = src[at..at + packed]
+        let r = LzmaRange.new(piece, 0)?
+        let goal = w.position() + plain
+        while w.position() < goal {
+            w.make_room()
+            let last = goal - w.gone
+            s.run(piece, mut r, mut w, start, std.num.min<u64>(last, w.end()), last)?
+            if s.ended { fail ArchiveFault.NotRead }
+            if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+        }
+        at += packed
+    }
+    if w.position() != size { fail ArchiveFault.NotRead }
+}

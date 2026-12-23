@@ -1,0 +1,402 @@
+/// Images of discs: ISO 9660 with its two ways of longer names (Rock Ridge and Joliet), and UDF, which holds the files of discs
+/// larger than ISO 9660 can tell of.
+namespace opah
+
+const SECTOR: u64 = 2048
+
+pub struct IsoArchive {
+    items: Vec<ArchiveItem>
+    /// Where the bytes of each item lie.
+    runs: Vec<Vec<(u64, u64)>>
+}
+
+pub fn read_iso(data: [u8]) -> IsoArchive fails { ArchiveFault } {
+    let a = IsoArchive { items: [], runs: [] }
+    let main: Option<u64> = .None
+    let wide: Option<u64> = .None
+    let has_udf = false
+    for s in 16..64 {
+        let at = s * SECTOR
+        if at + SECTOR > data.len { break }
+        let id = data[at + 1..at + 6]
+        if id == [66u8, 69u8, 65u8, 48u8, 49u8] || id == [84u8, 69u8, 65u8, 48u8, 49u8] { continue }
+        // NSR02 and NSR03 announce UDF.
+        if id[0..4] == [78u8, 83u8, 82u8, 48u8] {
+            has_udf = true
+            continue
+        }
+        if id != [67u8, 68u8, 48u8, 48u8, 49u8] { break }
+        match data[at] {
+            1 => if main is .None { main = .Some(at) }
+            2 => if data[at + 88] == 0x25 && data[at + 89] == 0x2f { wide = .Some(at) }
+            _ => {}
+        }
+    }
+    if has_udf {
+        let ok = try { a.read_udf(data)?; true } catch { _e => false }
+        if ok && a.items.len() > 0 { return a }
+        a.items.clear()
+        a.runs.clear()
+    }
+    let Some(at) = main else { fail ArchiveFault.NotRead }
+    // Rock Ridge keeps everything Unix knows of a file, so it goes before Joliet, which only has the names.
+    let rock = has_rock_ridge(data, at)
+    let from = if !rock.0 && wide is .Some(w) { w } else { at }
+    let seen: std.Map<u64, bool> = std.Map.new()
+    a.read_folder(data, std.bytes.load_u32_le(data, from + 158).to_u64() * SECTOR, std.bytes.load_u32_le(data, from + 166).to_u64(), "", from != at, rock, mut seen, 0)?
+    a
+}
+
+/// Whether the names are in Rock Ridge, and how many bytes to skip in each record before its entries.
+fn has_rock_ridge(data: [u8], descriptor: u64) -> (bool, u64) {
+    let at = std.bytes.load_u32_le(data, descriptor + 158).to_u64() * SECTOR
+    if at + 80 > data.len { return (false, 0) }
+    let len = data[at].to_u64()
+    if len < 41 { return (false, 0) }
+    let s = at + 34
+    if data[s] == 'S' && data[s + 1] == 'P' && data[s + 4] == 0xbe && data[s + 5] == 0xef { return (true, data[s + 6].to_u64()) }
+    (false, 0)
+}
+
+/// Seconds since 1970 of seven bytes: the year since 1900, then month to second, and the distance from UTC in quarters of an hour.
+fn iso_time(b: [u8]) -> Option<i64> {
+    if b.len < 7 || b[1] < 1 || b[1] > 12 || b[2] < 1 { return .None }
+    let day = std.time.days_from_civil(std.time.Date { year: 1900 + b[0].to_i32(), month: std.time.Month(b[1]), day: std.time.Day(1) }) + b[2].to_i64() - 1
+    .Some(day * 86400 + b[3].to_i64() * 3600 + b[4].to_i64() * 60 + b[5].to_i64() - signed_byte(b[6]).to_i64() * 900)
+}
+
+fn IsoArchive.read_folder(mut a: IsoArchive, data: [u8], from: u64, size: u64, path: str, is_wide: bool, rock: (bool, u64), mut seen: std.Map<u64, bool>, depth: u64) fails { ArchiveFault } {
+    if from > data.len || size > data.len - from || depth > 64 || seen.contains(from) || a.items.len() > 4000000 { fail ArchiveFault.NotRead }
+    seen.insert(from, true)
+    let at = from
+    let end = from + size
+    let goes_on = false
+    let number: u64 = 0
+    while at < end {
+        let len = data[at].to_u64()
+        if len == 0 {
+            at = (at / SECTOR + 1) * SECTOR
+            continue
+        }
+        if len < 34 || at + len > end { fail ArchiveFault.NotRead }
+        number += 1
+        let r = data[at..at + len]
+        at += len
+        // (the first two are the folder itself and the one above)
+        if number <= 2 { continue }
+        let name_len = r[32].to_u64()
+        if 33 + name_len > len { fail ArchiveFault.NotRead }
+        let raw = r[33..33 + name_len]
+        let i = ArchiveItem.new("")
+        let name = if is_wide { joliet_name(raw) } else { iso_name(raw) }
+        i.is_folder = r[25] & 2 != 0
+        i.time = iso_time(r[18..25])
+        let start = std.bytes.load_u32_le(r, 2).to_u64() * SECTOR
+        let count = std.bytes.load_u32_le(r, 10).to_u64()
+        let moved: Option<u64> = .None
+        if rock.0 && !is_wide {
+            let x = read_rock_ridge(data, r[std.num.min<u64>(33 + name_len + (1 - name_len % 2) + rock.1, len)..len])
+            if x.is_moved { continue }
+            if x.name.len() > 0 { name = text_of(x.name.view_of()) }
+            i.mode = x.mode
+            i.link = x.link.clone()
+            if x.time is .Some(t) { i.time = .Some(t) }
+            moved = x.moved_to
+        }
+        i.path = if path == "" { name } else { "$path/$name" }
+        if moved is .Some(sector) {
+            // (a folder too deep for ISO 9660 lies elsewhere)
+            let p = sector * SECTOR
+            if p + 34 > data.len { fail ArchiveFault.NotRead }
+            i.is_folder = true
+            let sub = i.path.clone()
+            a.items.push(i)
+            a.runs.push([])
+            a.read_folder(data, p, std.bytes.load_u32_le(data, p + 10).to_u64(), sub, is_wide, rock, mut seen, depth + 1)?
+            continue
+        }
+        if i.is_folder {
+            let sub = i.path.clone()
+            a.items.push(i)
+            a.runs.push([])
+            a.read_folder(data, start, count, sub, is_wide, rock, mut seen, depth + 1)?
+            continue
+        }
+        if start > data.len || count > data.len - start { fail ArchiveFault.NotRead }
+        if goes_on && a.items.len() > 0 {
+            let last = a.items.len() - 1
+            a.items[last].size += count
+            a.items[last].packed += count
+            a.runs[last].push((start, count))
+        } else {
+            i.size = count
+            i.packed = count
+            a.items.push(i)
+            a.runs.push([(start, count)])
+        }
+        goes_on = r[25] & 0x80 != 0
+    }
+}
+
+/// "README.TXT;1" is "README.TXT", and "MAKEFILE.;1" is "MAKEFILE".
+fn iso_name(raw: [u8]) -> str {
+    let end = raw.len
+    for i in 0..raw.len {
+        if raw[i] == ';' {
+            end = i
+            break
+        }
+    }
+    if end > 1 && raw[end - 1] == '.' { end -= 1 }
+    text_of(raw[0..end])
+}
+
+fn joliet_name(raw: [u8]) -> str {
+    let low: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < raw.len {
+        if raw[i] == 0 && raw[i + 1] == ';' { break }
+        low.push(raw[i + 1])
+        low.push(raw[i])
+        i += 2
+    }
+    text_of_utf16(low.view_of())
+}
+
+struct RockRidge { name: Vec<u8>, mode: u32, link: str, time: Option<i64>, moved_to: Option<u64>, is_moved: bool }
+
+fn read_rock_ridge(data: [u8], record: [u8]) -> RockRidge {
+    let x = RockRidge { name: [], mode: 0, link: "", time: .None, moved_to: .None, is_moved: false }
+    let b = record.to_vec()
+    let link: Vec<u8> = []
+    let joins = true
+    let hops: u64 = 0
+    loop {
+        let next: Option<(u64, u64)> = .None
+        let at: u64 = 0
+        while at + 4 <= b.len() {
+            let len = b[at + 2].to_u64()
+            if len < 4 || at + len > b.len() { break }
+            let e = b.view_of()[at..at + len].to_vec()
+            at += len
+            let kind = e[0].to_u32() << 8 | e[1].to_u32()
+            if kind == 0x4e4d && len > 5 {
+                x.name.push_bytes(e.view_of()[5..len])
+            } else if kind == 0x5058 && len >= 12 {
+                x.mode = std.bytes.load_u32_le(e.view_of(), 4)
+            } else if kind == 0x434c && len >= 12 {
+                x.moved_to = .Some(std.bytes.load_u32_le(e.view_of(), 4).to_u64())
+            } else if kind == 0x5245 {
+                x.is_moved = true
+            } else if kind == 0x4345 && len >= 28 {
+                next = .Some((std.bytes.load_u32_le(e.view_of(), 4).to_u64() * SECTOR + std.bytes.load_u32_le(e.view_of(), 12).to_u64(), std.bytes.load_u32_le(e.view_of(), 20).to_u64()))
+            } else if kind == 0x5446 && len > 5 {
+                // (creation, then change: each has seven bytes, or seventeen in the long form, which nobody uses)
+                let p = 5u64 + (if e[4] & 1 != 0 { 7 } else { 0 })
+                if e[4] & 0x82 == 2 && p + 7 <= len { x.time = iso_time(e.view_of()[p..p + 7]) }
+            } else if kind == 0x534c && len > 5 {
+                let p: u64 = 5
+                while p + 2 <= len {
+                    let flags = e[p]
+                    let n = e[p + 1].to_u64()
+                    if p + 2 + n > len { break }
+                    if !joins { link.push('/') }
+                    if flags & 8 != 0 {
+                        link.clear()
+                        link.push('/')
+                        joins = true
+                    } else {
+                        if flags & 2 != 0 { link.push('.') }
+                        if flags & 4 != 0 { link.push_bytes("..") }
+                        link.push_bytes(e.view_of()[p + 2..p + 2 + n])
+                        joins = flags & 1 != 0
+                    }
+                    p += 2 + n
+                }
+            }
+        }
+        hops += 1
+        let Some((from, n)) = next else { break }
+        if hops > 16 || from > data.len || n > data.len - from { break }
+        b = data[from..from + n].to_vec()
+    }
+    x.link = text_of(link.view_of())
+    x
+}
+
+/// Where the parts of a UDF disc lie: its partitions start at these bytes.
+struct Udf { block: u64, starts: Vec<u64> }
+
+fn udf_tag(data: [u8], at: u64) -> u64 { if at + 512 > data.len { 0 } else { std.bytes.load_u16_le(data, at).to_u64() } }
+
+fn Udf.place(u: Udf, data: [u8], part: u64, block: u64, size: u64) -> u64 fails { ArchiveFault } {
+    if part >= u.starts.len() { fail ArchiveFault.NotRead }
+    let at = u.starts[part] + block * u.block
+    if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+    at
+}
+
+fn IsoArchive.read_udf(mut a: IsoArchive, data: [u8]) fails { ArchiveFault } {
+    let anchor = 256 * SECTOR
+    if udf_tag(data, anchor) != 2 { fail ArchiveFault.NotRead }
+    let at = std.bytes.load_u32_le(data, anchor + 20).to_u64() * SECTOR
+    let end = at + std.bytes.load_u32_le(data, anchor + 16).to_u64()
+    let parts: Vec<(u64, u64)> = []
+    let u = Udf { block: SECTOR, starts: [] }
+    let set: Option<(u64, u64)> = .None
+    while at < end {
+        match udf_tag(data, at) {
+            5 => parts.push((std.bytes.load_u16_le(data, at + 22).to_u64(), std.bytes.load_u32_le(data, at + 188).to_u64() * SECTOR))
+            6 => {
+                u.block = std.bytes.load_u32_le(data, at + 212).to_u64()
+                set = .Some((std.bytes.load_u32_le(data, at + 252).to_u64(), std.bytes.load_u16_le(data, at + 256).to_u64()))
+                let n = std.bytes.load_u32_le(data, at + 268).to_u64()
+                let m = at + 440
+                for _i in 0..std.num.min<u64>(n, 8) {
+                    if m + 6 > data.len || data[m] != 1 { fail ArchiveFault.NotRead }
+                    let number = std.bytes.load_u16_le(data, m + 4).to_u64()
+                    for p in parts { if p.0 == number { u.starts.push(p.1) } }
+                    m += data[m + 1].to_u64()
+                }
+            }
+            8 | 0 => break
+            _ => {}
+        }
+        at += SECTOR
+    }
+    let Some((block, part)) = set else { fail ArchiveFault.NotRead }
+    let s = u.place(data, part, block, 512)?
+    if udf_tag(data, s) != 256 { fail ArchiveFault.NotRead }
+    let seen: std.Map<u64, bool> = std.Map.new()
+    a.read_udf_folder(data, u, std.bytes.load_u16_le(data, s + 408).to_u64(), std.bytes.load_u32_le(data, s + 404).to_u64(), "", mut seen, 0)?
+}
+
+struct UdfFile { size: u64, runs: Vec<(u64, u64)>, time: Option<i64>, mode: u32, kind: u8 }
+
+fn Udf.file(u: Udf, data: [u8], part: u64, block: u64) -> UdfFile fails { ArchiveFault } {
+    let at = u.place(data, part, block, 216)?
+    let tag = udf_tag(data, at)
+    if tag != 261 && tag != 266 { fail ArchiveFault.NotRead }
+    let more: u64 = if tag == 266 { 40 } else { 0 }
+    let size = std.bytes.load_u64_le(data, at + 56)
+    let t = at + (if tag == 266 { 92 } else { 84 })
+    let rights = std.bytes.load_u32_le(data, at + 44)
+    // (five bits for each of other, group and owner; the lowest three are execute, write and read)
+    let mode: u32 = 0
+    for i in 0u32..3 { mode |= ((rights >> (i * 5)) & 7) << (i * 3) }
+    let f = UdfFile { size, runs: [], time: udf_time(data[t..t + 12]), mode, kind: data[at + 27] }
+    let ext = std.bytes.load_u32_le(data, at + 168 + more).to_u64()
+    let len = std.bytes.load_u32_le(data, at + 172 + more).to_u64()
+    let p = at + 176 + more + ext
+    let how = std.bytes.load_u16_le(data, at + 34) & 7
+    if p > data.len || len > data.len - p { fail ArchiveFault.NotRead }
+    if how == 3 {
+        f.runs.push((p, std.num.min<u64>(len, size)))
+        return f
+    }
+    let step: u64 = if how == 0 { 8 } else { 16 }
+    let left = size
+    let i: u64 = 0
+    while i + step <= len && left > 0 {
+        let word = std.bytes.load_u32_le(data, p + i).to_u64()
+        let n = std.num.min<u64>(word & 0x3fffffff, left)
+        if n == 0 { break }
+        if word >> 30 == 3 { fail ArchiveFault.NotRead }
+        let to = if how == 0 { part } else { std.bytes.load_u16_le(data, p + i + 8).to_u64() }
+        f.runs.push((if word >> 30 == 0 { u.place(data, to, std.bytes.load_u32_le(data, p + i + 4).to_u64(), n)? } else { std.u64.MAX }, n))
+        left -= n
+        i += step
+    }
+    if left > 0 { fail ArchiveFault.NotRead }
+    f
+}
+
+fn udf_time(b: [u8]) -> Option<i64> {
+    let year = std.bytes.load_u16_le(b, 2).to_i32()
+    if year < 1970 || year > 2200 || b[4] < 1 || b[4] > 12 || b[5] < 1 { return .None }
+    let day = std.time.days_from_civil(std.time.Date { year, month: std.time.Month(b[4]), day: std.time.Day(1) }) + b[5].to_i64() - 1
+    let zone = (std.bytes.load_u16_le(b, 0) & 0xfff).to_i64()
+    if zone >= 2048 { zone -= 4096 }
+    if zone == -2047 { zone = 0 }
+    .Some(day * 86400 + b[6].to_i64() * 3600 + b[7].to_i64() * 60 + b[8].to_i64() - zone * 60)
+}
+
+fn IsoArchive.read_udf_folder(mut a: IsoArchive, data: [u8], u: Udf, part: u64, block: u64, path: str, mut seen: std.Map<u64, bool>, depth: u64) fails { ArchiveFault } {
+    let key = (part << 40) | block
+    if depth > 128 || seen.contains(key) || a.items.len() > 4000000 { fail ArchiveFault.NotRead }
+    seen.insert(key, true)
+    let f = u.file(data, part, block)?
+    let list: Vec<u8> = []
+    for r in f.runs { if r.0 != std.u64.MAX { list.push_bytes(data[r.0..r.0 + r.1]) } }
+    let at: u64 = 0
+    while at + 38 <= list.len() {
+        let d: [u8] = list.view_of()
+        if std.bytes.load_u16_le(d, at) != 257 { break }
+        let marks = d[at + 18]
+        let name_len = d[at + 19].to_u64()
+        let to_block = std.bytes.load_u32_le(d, at + 24).to_u64()
+        let to_part = std.bytes.load_u16_le(d, at + 28).to_u64()
+        let from = at + 38 + std.bytes.load_u16_le(d, at + 36).to_u64()
+        if from + name_len > d.len { fail ArchiveFault.NotRead }
+        let raw = d[from..from + name_len]
+        at = (from + name_len + 3) & ~3u64
+        if marks & 12 != 0 || name_len == 0 { continue }
+        let name = udf_name(raw)
+        let e = u.file(data, to_part, to_block)?
+        let i = ArchiveItem.new(if path == "" { name } else { "$path/$name" })
+        i.time = e.time
+        i.mode = e.mode
+        i.is_folder = marks & 2 != 0
+        if i.is_folder {
+            let sub = i.path.clone()
+            a.items.push(i)
+            a.runs.push([])
+            a.read_udf_folder(data, u, to_part, to_block, sub, mut seen, depth + 1)?
+        } else {
+            i.size = e.size
+            i.packed = e.size
+            a.items.push(i)
+            a.runs.push(e.runs.clone())
+        }
+    }
+}
+
+fn udf_name(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    if raw[0] == 16 {
+        let low: Vec<u8> = []
+        let i: u64 = 1
+        while i + 1 < raw.len {
+            low.push(raw[i + 1])
+            low.push(raw[i])
+            i += 2
+        }
+        return text_of_utf16(low.view_of())
+    }
+    for b in raw[1..raw.len] { push_letter(mut out, b.to_u32()) }
+    text_of(out)
+}
+
+fn unpack_iso(data: [u8], a: IsoArchive, wanted: [bool], mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
+    let zeros: Vec<u8> = Vec.filled(65536, 0u8)
+    for i in 0..a.items.len() {
+        if !wanted[i] { continue }
+        if !u.start(a.items[i], progress) { fail u.fault_of(.Stopped) }
+        if a.items[i].is_folder { continue }
+        if a.items[i].link == "" {
+            for r in a.runs[i] {
+                if r.0 != std.u64.MAX {
+                    try { feed_in_parts(data[r.0..r.0 + r.1], { x => u.write(x, progress) })? } catch { e => fail u.fault_of(e) }
+                    continue
+                }
+                let left = r.1
+                while left > 0 {
+                    let n = std.num.min<u64>(left, zeros.len())
+                    if !u.write(zeros.view_of()[0..n], progress) { fail u.fault_of(.Stopped) }
+                    left -= n
+                }
+            }
+        }
+        if !u.finish(progress) { fail u.fault_of(.Stopped) }
+    }
+}

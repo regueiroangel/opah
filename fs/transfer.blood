@@ -1,0 +1,376 @@
+/// Copying and moving.
+///
+/// rustyfiles copies one file after another and waits for the disk after each (`fsync`). Here the files are written side by side
+/// under temporary names, the disk is waited for once per batch (`syncfs`), and only then does each file get its name. The promise
+/// is the same: what stands under a final name is whole and on the disk, and a file is replaced only by one that is.
+namespace opah
+
+@derive(Copy, Eq)
+pub enum TransferKind { Copy, Move }
+
+@derive(Copy, Eq)
+pub enum Conflict {
+    /// A folder over a folder merges; anything else is replaced.
+    Replace
+    Skip
+    /// Beside it, as "name (2).ext".
+    KeepBoth
+}
+
+pub struct Planned {
+    pub from: std.bytes.Bytes
+    pub to: std.bytes.Bytes
+    pub from_dir: bool
+    /// Something stands at `to`, and whether that is a folder.
+    pub taken: bool
+    pub taken_dir: bool
+}
+
+pub struct TransferPlan { pub kind: TransferKind, pub folder: std.bytes.Bytes, pub items: Vec<Planned> }
+
+@derive(Copy, Eq)
+pub enum PlanRefused { InsideItself, Missing }
+
+/// What goes where, before anything is touched. `folder` is where the sources go.
+pub fn plan_transfer(kind: TransferKind, sources: Vec<std.bytes.Bytes>, folder: [u8]) -> TransferPlan needs { std.os.Libc } fails { PlanRefused } {
+    let dest = bytes_of(folder)
+    let plan = TransferPlan { kind, folder: dest, items: [] }
+    for i in 0..sources.len() {
+        let from = sources[i].clone()
+        // (an item inside another one goes with it; moved on its own it would be gone when its turn comes)
+        if kind == .Move && nested(sources, i) { continue }
+        let Some(s) = look_at(from) else { fail PlanRefused.Missing }
+        let from_dir = is_folder(s)
+        if from_dir && lies_in(folder, from) { fail PlanRefused.InsideItself }
+        let to = child_path(folder, leaf_of(from))
+        if same_path(to, from) {
+            if kind == .Move { continue }
+            // a copy into its own folder stands beside the original without a question
+            let beside = plan.free_name(leaf_of(from), from_dir)
+            plan.items.push(Planned { from, to: beside, from_dir, taken: false, taken_dir: false })
+            continue
+        }
+        if plan.has(to) {
+            // two sources of one name: the first keeps it
+            let beside = plan.free_name(leaf_of(from), from_dir)
+            plan.items.push(Planned { from, to: beside, from_dir, taken: false, taken_dir: false })
+            continue
+        }
+        let there = look_at(to)
+        let taken_dir = if there is .Some(t) { is_folder(t) } else { false }
+        plan.items.push(Planned { from, to, from_dir, taken: there is .Some(_), taken_dir })
+    }
+    plan
+}
+
+fn nested(sources: Vec<std.bytes.Bytes>, i: u64) -> bool {
+    for j in 0..sources.len() { if j != i && !same_path(sources[j], sources[i]) && lies_in(sources[i], sources[j]) { return true } }
+    false
+}
+
+fn TransferPlan.has(p: TransferPlan, to: std.bytes.Bytes) -> bool {
+    for x in p.items { if same_path(x.to, to) { return true } }
+    false
+}
+
+/// "name (2).ext", "name (3).ext": the first one free on the disk and in the plan.
+fn TransferPlan.free_name(p: TransferPlan, name: [u8], is_dir: bool) -> std.bytes.Bytes needs { std.os.Libc } {
+    let n: u64 = 2
+    loop {
+        let to = child_path(p.folder, numbered_name(name, is_dir, n))
+        if !p.has(to) && look_at(to) is .None { return to }
+        n += 1
+    }
+}
+
+pub fn numbered_name(name: [u8], is_dir: bool, n: u64) -> std.bytes.Bytes {
+    let dot = if is_dir { name.len() } else { ext_at(name) }
+    // (`ext_at` is behind the dot; a name that ends in a dot has an empty extension)
+    let stem = if dot < name.len() { dot - 1 } else { name.len() }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(name[0..stem])
+    b.push_str(" ($n)")
+    b.push_bytes(name[stem..name.len()])
+    b
+}
+
+pub fn TransferPlan.conflicts(p: TransferPlan) -> u64 {
+    let n: u64 = 0
+    for x in p.items { if x.taken { n += 1 } }
+    n
+}
+
+/// One answer for every item whose place is taken.
+pub fn TransferPlan.resolve(mut p: TransferPlan, how: Conflict) needs { std.os.Libc } {
+    if how == .Replace { return }
+    let items: Vec<Planned> = []
+    std.mem.swap(mut items, mut p.items)
+    for x in move items {
+        let x = move x
+        if x.taken {
+            if how == .Skip { continue }
+            x.to = p.free_name(leaf_of(x.from), x.from_dir)
+            x.taken = false
+        }
+        p.items.push(move x)
+    }
+}
+
+/// Files written before the disk is waited for: enough to make the wait cheap, few enough to see them arrive.
+const BATCH_FILES: u64 = 4096
+const BATCH_BYTES: u64 = 1073741824
+const COPY_STEP: u64 = 67108864
+
+struct CopyTask {
+    from: TreeItem
+    to: std.bytes.Bytes
+    /// The planned item it belongs to.
+    item: u32
+}
+
+/// Does what the plan says. Failures are collected; the rest goes on.
+pub fn run_transfer(plan: TransferPlan, progress: Progress) -> Outcome needs { std.os.Libc, std.tasks.Tasks, FilesSys } {
+    let out = Outcome.new()
+    let tasks: Vec<CopyTask> = []
+    let folders: Vec<CopyTask> = []
+    let copied: Vec<u32> = []
+    for i in 0..plan.items.len() {
+        if progress.cancelled() { break }
+        let p: view Planned = plan.items[i]
+        let Some(s) = look_at(p.from) else {
+            out.fail(p.from, std.os.ENOENT)
+            continue
+        }
+        if p.taken && p.from_dir != p.taken_dir {
+            // a folder where a file goes, or the other way: that has to go first
+            let failed = out.failures.len()
+            remove_one(p.to, progress, mut out)
+            if out.failures.len() > failed { continue }
+        }
+        if plan.kind == .Move && !(p.from_dir && p.taken && p.taken_dir) {
+            let code = try { if p.taken { rename_over(p.from, p.to)? } else { rename_new(p.from, p.to)? }; 0 } catch { std.os.Errno { code } => code }
+            if code == 0 {
+                progress.expect(1, 0)
+                progress.add(1, 0)
+                out.done.push(Moved { from: p.from.clone(), to: p.to.clone() })
+                continue
+            }
+            if code != std.os.EXDEV {
+                out.fail(p.from, code)
+                continue
+            }
+        }
+        copied.push(i.to_u32())
+        let root = TreeItem.of(p.from, s)
+        if !p.from_dir {
+            progress.expect(1, root.size)
+            tasks.push(CopyTask { from: root, to: p.to.clone(), item: i.to_u32() })
+            continue
+        }
+        let tree = gather_tree(p.from, true)
+        if tree.unreadable > 0 { out.fail(p.from, std.os.EACCES) }
+        progress.expect(tree.files.len() + tree.folders.len() + 1, tree.bytes)
+        folders.push(CopyTask { from: root, to: p.to.clone(), item: i.to_u32() })
+        let Tree { folders: inner, files, .. } = move tree
+        for f in move inner {
+            let to = moved_path(f.path, p.from, p.to)
+            folders.push(CopyTask { from: move f, to, item: i.to_u32() })
+        }
+        for f in move files {
+            let to = moved_path(f.path, p.from, p.to)
+            tasks.push(CopyTask { from: move f, to, item: i.to_u32() })
+        }
+    }
+    let failed: Vec<bool> = Vec.filled(plan.items.len(), false)
+    for f in out.failures { for i in copied { if lies_in(f.path, plan.items[i.to_u64()].from) { failed[i.to_u64()] = true } } }
+    for f in folders {
+        let code = make_folder(f.to)
+        out.fail(f.to, code)
+        if code != 0 { failed[f.item.to_u64()] = true }
+    }
+    // (the temporary names of two copies into one folder must differ)
+    let tag = std.perf.now_ns()
+    let from: u64 = 0
+    while from < tasks.len() && !progress.cancelled() {
+        let to = from
+        let bytes: u64 = 0
+        while to < tasks.len() && to - from < BATCH_FILES && bytes < BATCH_BYTES {
+            bytes += tasks[to].from.size
+            to += 1
+        }
+        copy_batch(tasks.view_of()[from..to], plan.folder, tag, from, progress, mut out, mut failed)
+        from = to
+    }
+    out.cancelled = progress.cancelled()
+    // permissions and dates of folders last: a read-only one could not be filled, and filling one changes its date
+    let k = folders.len()
+    while k > 0 {
+        k -= 1
+        dress(folders[k].to, folders[k].from)
+        progress.add(1, 0)
+    }
+    if out.cancelled { return out }
+    let sources: Vec<std.bytes.Bytes> = []
+    for i in copied {
+        let p: view Planned = plan.items[i.to_u64()]
+        if failed[i.to_u64()] { continue }
+        out.done.push(Moved { from: p.from.clone(), to: p.to.clone() })
+        sources.push(p.from.clone())
+    }
+    if plan.kind == .Move && sources.len() > 0 {
+        // the sources go only when all of them, names included, is on the other disk
+        let code = sync_disk_of(plan.folder)
+        if code != 0 { out.fail(plan.folder, code) } else { for s in sources { remove_one(s, progress, mut out) } }
+    }
+    out
+}
+
+fn moved_path(path: [u8], from: [u8], to: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(to.len() + path.len() - from.len() + 1)
+    b.push_bytes(to)
+    b.push_bytes(path[from.len()..path.len()])
+    b
+}
+
+/// 0, or why there is no folder at `path` now.
+fn make_folder(path: [u8]) -> i32 needs { std.os.Libc } {
+    let code = mkdir_code(path)
+    if code != std.os.EEXIST { return code }
+    if look_at(path) is .Some(s) {
+        if is_folder(s) { return 0 }
+        // a file, or a link to a folder: merging would write through it
+        let gone = try { std.os.unlink_bytes(path)?; 0 } catch { std.os.Errno { code } => code }
+        return if gone != 0 { gone } else { mkdir_code(path) }
+    }
+    mkdir_code(path)
+}
+
+fn mkdir_code(path: [u8]) -> i32 needs { std.os.Libc } { try { std.os.mkdir_bytes(path, 0o700)?; 0 } catch { std.os.Errno { code } => code } }
+
+fn part_path(to: [u8], tag: u64, n: u64) -> std.bytes.Bytes {
+    child_path(parent_of(to), ".opah-${std.text.fmt_hex_u64(tag, 0)}-$n.part")
+}
+
+fn copy_batch(tasks: [CopyTask], folder: std.bytes.Bytes, tag: u64, base: u64, progress: Progress, mut out: Outcome, mut failed: Vec<bool>) needs { std.os.Libc, std.tasks.Tasks, FilesSys } {
+    let codes: Vec<i32> = Vec.filled(tasks.len(), 0)
+    std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), COPY_CHUNK, { c, mut part =>
+        for k in 0..part.len() {
+            let i = c * COPY_CHUNK + k
+            part[k] = if progress.cancelled() { ECANCELED } else { write_part(tasks[i].from, part_path(tasks[i].to, tag, base + i), progress) }
+        }
+    })
+    let synced = if progress.cancelled() { ECANCELED } else { sync_disk_of(folder) }
+    std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), COPY_CHUNK, { c, mut part =>
+        for k in 0..part.len() {
+            let i = c * COPY_CHUNK + k
+            let temporary = part_path(tasks[i].to, tag, base + i)
+            if part[k] == 0 && synced == 0 { part[k] = put_in_place(temporary, tasks[i].to) } else if part[k] == 0 { part[k] = synced }
+            if part[k] != 0 { let _ = try std.os.unlink_bytes(temporary) }
+        }
+    })
+    for i in 0..tasks.len() {
+        if codes[i] == 0 { continue }
+        failed[tasks[i].item.to_u64()] = true
+        if codes[i] != ECANCELED { out.fail(tasks[i].from.path, codes[i]) }
+    }
+}
+
+const COPY_CHUNK: u64 = 16
+
+/// Writes a file or a link under its temporary name, with its permissions and dates.
+fn write_part(item: TreeItem, to: std.bytes.Bytes, progress: Progress) -> i32 needs { std.os.Libc, FilesSys } {
+    try {
+        if item.is_link() {
+            let target = read_link(item.path)?
+            make_link(target, to)?
+            set_item_times(to, item.times, true)?
+            progress.add(1, 0)
+            return 0
+        }
+        // (a pipe or a device has no content to copy, and opening a pipe would wait for its other end)
+        if item.mode & S_IFMT != 0x8000 { return std.os.EINVAL }
+        write_file(item, to, progress)?
+        // (Windows gives a file the time of its closing, so this comes after that)
+        if std.os.target() is .Windows {
+            set_item_times(to, item.times, false)?
+            set_mode(to, item.mode)?
+        }
+        progress.add(1, 0)
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+}
+
+fn write_file(item: TreeItem, to: std.bytes.Bytes, progress: Progress) needs { std.os.Libc, FilesSys } fails { std.os.Errno } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer let_go(move cwd)
+    let from = cwd.open_at_bytes(item.path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+    defer close_file(move from)
+    let part = cwd.open_at_bytes(to, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
+    defer close_file(move part)
+    copy_content(from, part, progress)?
+    if std.os.target() is .Windows { return }
+    let raw = part.borrow().raw_fd()
+    std.os.fchmod(raw, item.mode & 0o7777)?
+    std.os.futimens(raw, std.os.FileTimes { access: std.os.Timespec { sec: item.times[0], nsec: item.times[1] }, modified: std.os.Timespec { sec: item.times[2], nsec: item.times[3] } })?
+}
+
+fn copy_content(from: std.os.Fd, to: std.os.Fd, progress: Progress) needs { std.os.Libc, FilesSys } fails { std.os.Errno } {
+    let (a, b) = (from.borrow().raw_fd(), to.borrow().raw_fd())
+    let first = true
+    loop {
+        if progress.cancelled() { fail std.os.Errno { code: ECANCELED } }
+        let n = try { kernel_copy(a, b, COPY_STEP)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else if first { -1 } else { fail std.os.Errno { code } }
+        }
+        if n < 0 { break }
+        if n == 0 {
+            // (some file systems, /proc among them, answer 0 for a file that does hold something)
+            if first { break }
+            return
+        }
+        first = false
+        progress.add(0, n.to_u64())
+    }
+    // the kernel cannot copy between these two: through a buffer
+    let buf: Vec<u8> = Vec.filled(HASH_BYTES, 0u8)
+    let at: u64 = 0
+    loop {
+        if progress.cancelled() { fail std.os.Errno { code: ECANCELED } }
+        let n = from.pread(mut buf.view_of_mut(), at)?
+        if n == 0 { return }
+        let put: u64 = 0
+        while put < n { put += to.pwrite(buf.view_of()[put..n], at + put)? }
+        at += n
+        progress.add(0, n)
+    }
+}
+
+/// Gives a written file its name.
+fn put_in_place(temporary: std.bytes.Bytes, to: std.bytes.Bytes) -> i32 needs { std.os.Libc, FilesSys, std.tasks.Tasks } {
+    let code = try { rename_over(temporary, to)?; 0 } catch { std.os.Errno { code } => code }
+    if code != std.os.EISDIR { return code }
+    // a folder merged into this one held a folder of this name
+    let out = Outcome.new()
+    remove_one(to, Progress.new(), mut out)
+    if out.failures.len() > 0 { return out.failures[0].code }
+    try { rename_over(temporary, to)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+fn dress(path: std.bytes.Bytes, like: TreeItem) needs { FilesSys } {
+    let _ = try set_mode(path, like.mode & 0o7777)
+    let _ = try set_item_times(path, like.times, false)
+}
+
+/// Waits until everything written to the disk that `path` is on is there. 0, or what went wrong with it.
+fn sync_disk_of(path: std.bytes.Bytes) -> i32 needs { std.os.Libc, FilesSys } {
+    try {
+        let dir = std.os.DirFd.open_dir_bytes(path)?
+        defer (move dir).close_quiet()
+        sync_folder_disk(dir.raw_fd())?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+}

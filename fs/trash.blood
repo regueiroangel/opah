@@ -1,0 +1,244 @@
+/// The trash that Nautilus, Dolphin and every other file manager on Linux share (freedesktop.org's specification): the item lies
+/// in `files`, and a record of where it came from in `info`.
+namespace opah
+
+///
+/// macOS has one folder for the items and keeps where they came from to itself, so there the records stand with this program's data.
+/// Windows is another matter: see `fs/recycle.blood`.
+pub struct Trash { pub files: std.bytes.Bytes, pub info: std.bytes.Bytes, home: std.bytes.Bytes }
+
+pub struct TrashedItem {
+    /// Its name in the trash; the record has the same one.
+    pub name: std.bytes.Bytes
+    pub original: std.bytes.Bytes
+    /// As the record says it, in local time: 2026-12-23T14:05:09.
+    pub deleted: str
+    pub is_dir: bool
+    pub size: u64
+}
+
+/// The user's trash.
+pub fn Trash.of_user() -> Trash needs { std.sys.Env } {
+    if std.os.target() is .MacOs { return Trash { files: child_path(home_folder(), ".Trash"), info: child_path(data_home(), "opah/trash"), home: bytes_of(home_folder()) } }
+    let root = child_path(data_home(), "Trash")
+    Trash { files: child_path(root, "files"), info: child_path(root, "info"), home: bytes_of(home_folder()) }
+}
+
+/// Where the record of an item stands.
+pub fn Trash.record(t: Trash, name: [u8]) -> std.bytes.Bytes {
+    if std.os.target() is .Windows { return record_of(name) }
+    let p = child_path(t.info, name)
+    p.push_str(".trashinfo")
+    p
+}
+
+/// Where an item itself lies. On Windows its name is all of its path, as each disk has a bin.
+pub fn Trash.item(t: Trash, name: [u8]) -> std.bytes.Bytes { if std.os.target() is .Windows { bytes_of(name) } else { child_path(t.files, name) } }
+
+pub fn Trash.name_of(t: Trash, path: [u8]) -> std.bytes.Bytes {
+    let _ = t
+    if std.os.target() is .Windows { bytes_of(path) } else { bytes_of(leaf_of(path)) }
+}
+
+/// Moves items to the trash. The record is written before the item moves, so nothing lies in the trash without one.
+pub fn Trash.put(t: Trash, paths: Vec<std.bytes.Bytes>, progress: Progress) -> Outcome needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Process, FilesSys } {
+    let out = Outcome.new()
+    let user = if std.os.target() is .Windows { user_sid() } else { "" }
+    let made = if std.os.target() is .Windows { 0 } else { try { std.os.mkdir_all(text_of(t.files))?; std.os.mkdir_all(text_of(t.info))?; 0 } catch { std.os.Errno { code } => code } }
+    if made != 0 {
+        out.fail(t.files, made)
+        return out
+    }
+    progress.expect(paths.len(), 0)
+    let date = local_text(std.time.wall_ns() / 1000000, "%Y-%m-%dT%H:%M:%S")
+    // (one after another: all of them change the same two folders, and workers would only wait for each other)
+    for p in paths {
+        if progress.cancelled() { break }
+        let put = if std.os.target() is .Windows { bin_put(p, user, out.done.len()) } else { t.put_one(p, date) }
+        let code = put.code
+        if code == std.os.EXDEV { code = t.put_across(p, date, progress, mut out) } else if code == 0 { out.done.push(Moved { from: p.clone(), to: put.to.clone() }) }
+        if code != ECANCELED { out.fail(p, code) }
+        progress.add(1, 0)
+    }
+    out.cancelled = progress.cancelled()
+    out
+}
+
+struct Put { code: i32, to: std.bytes.Bytes }
+
+fn Trash.put_one(t: Trash, path: std.bytes.Bytes, date: str) -> Put needs { std.os.Libc, FilesSys } {
+    let none = std.bytes.Bytes.new()
+    // (an item of the trash is not trashed again, and the trash does not go into itself)
+    if lies_in(path, t.files) || lies_in(path, t.info) || lies_in(t.files, path) || lies_in(t.info, path) { return Put { code: std.os.EINVAL, to: none } }
+    let n: u64 = 0
+    loop {
+        let name = trash_name(leaf_of(path), n)
+        n += 1
+        let code = write_record(t.record(name), path, date)
+        if code == std.os.EEXIST { continue }
+        if code != 0 { return Put { code, to: none } }
+        let to = child_path(t.files, name)
+        code = try { rename_new(path, to)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return Put { code, to } }
+        let _ = try std.os.unlink_bytes(t.record(name))
+        // (an item without a record, left by something else, has this name)
+        if code != std.os.EEXIST { return Put { code, to: none } }
+    }
+}
+
+/// An item on another file system: copied, and deleted once all of it is on the disk.
+fn Trash.put_across(t: Trash, path: std.bytes.Bytes, date: str, progress: Progress, mut out: Outcome) -> i32 needs { std.os.Libc, std.tasks.Tasks, FilesSys } {
+    let Some(s) = look_at(path) else { return std.os.ENOENT }
+    let n: u64 = 0
+    loop {
+        let name = trash_name(leaf_of(path), n)
+        n += 1
+        let to = child_path(t.files, name)
+        if look_at(to) is .Some(_) { continue }
+        let code = write_record(t.record(name), path, date)
+        if code == std.os.EEXIST { continue }
+        if code != 0 { return code }
+        let plan = TransferPlan { kind: .Move, folder: t.files.clone(), items: [] }
+        plan.items.push(Planned { from: path.clone(), to: to.clone(), from_dir: is_folder(s), taken: false, taken_dir: false })
+        let did = run_transfer(plan, progress)
+        if did.done.len() > 0 { out.done.push(Moved { from: path.clone(), to }) } else {
+            remove_one(to, Progress.new(), mut out)
+            let _ = try std.os.unlink_bytes(t.record(name))
+        }
+        for f in did.failures { out.failures.push(f.clone()) }
+        return if did.cancelled { ECANCELED } else { 0 }
+    }
+}
+
+/// "report.txt", "report 1.txt", "report 2.txt"
+fn trash_name(name: [u8], n: u64) -> std.bytes.Bytes {
+    if n == 0 { return bytes_of(name) }
+    let dot = ext_at(name)
+    let stem = if dot < name.len() { dot - 1 } else { name.len() }
+    let b = bytes_of(name[0..stem])
+    b.push_str(" $n")
+    b.push_bytes(name[stem..name.len()])
+    b
+}
+
+fn write_record(path: std.bytes.Bytes, original: std.bytes.Bytes, date: str) -> i32 needs { std.os.Libc } {
+    write_fresh(path, bytes_of("[Trash Info]\nPath=${escape_path(original)}\nDeletionDate=$date\n"))
+}
+
+/// Writes a file that must not be there yet. 0, or what went wrong.
+fn write_fresh(path: std.bytes.Bytes, content: std.bytes.Bytes) -> i32 needs { std.os.Libc } {
+    try {
+        let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer let_go(move cwd)
+        let fd = cwd.open_at_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
+        defer close_file(move fd)
+        std.os.write_raw_all(fd.borrow().raw_fd(), content)?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+}
+
+/// A path with every byte but the plain ones as %XX.
+pub fn escape_path(path: [u8]) -> str {
+    let s = ""
+    for b in path {
+        if b < 128 && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' || b == '/') { s.push_byte(b) } else { s.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+    }
+    s
+}
+
+pub fn unescape_path(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() && std.text.is_ascii_hexdigit(s[i + 1]) && std.text.is_ascii_hexdigit(s[i + 2]) {
+            b.push_byte(hex_digit(s[i + 1]) * 16 + hex_digit(s[i + 2]))
+            i += 3
+        } else {
+            b.push_byte(s[i])
+            i += 1
+        }
+    }
+    b
+}
+
+fn hex_digit(b: u8) -> u8 { if b <= '9' { b - '0' } else { (b | 32) - 'a' + 10 } }
+
+/// What lies in the trash, latest first. Records without an item are left out.
+pub fn Trash.list(t: Trash) -> Vec<TrashedItem> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, FilesSys } {
+    if std.os.target() is .Windows { return bin_list(user_sid()) }
+    let l = try { read_folder(t.files)? } catch { std.os.Errno { .. } => Listing.new() }
+    let out: Vec<TrashedItem> = []
+    for i in 0..l.len() {
+        let name = l.raw(i)
+        let text = std.sys.Fs.read_text(text_of(t.record(name))) ?? ""
+        let original = std.bytes.Bytes.new()
+        let deleted = ""
+        for line in text.lines() {
+            let line = line.trim()
+            if line.starts_with("Path=") && original.is_empty() { original = unescape_path(line[5..line.len()]) }
+            if line.starts_with("DeletionDate=") && deleted == "" { deleted = line[13..line.len()].clone() }
+        }
+        if !text.starts_with("[Trash Info]") || original.is_empty() {
+            // (on macOS the Finder puts items there too: the best that can be said is that they were the user's)
+            if !(std.os.target() is .MacOs) || starts_with(name, ".") { continue }
+            original = child_path(t.home, name)
+            deleted = local_text(l.entries[i].modified_ms, "%Y-%m-%dT%H:%M:%S")
+        }
+        out.push(TrashedItem { name: bytes_of(name), original, deleted, is_dir: l.entries[i].is_dir(), size: l.entries[i].size })
+    }
+    // (ISO dates sort as text)
+    out.sort_by({ a, b => std.text.cmp(b.deleted, a.deleted).then_with({ => std.bytes.cmp(a.name, b.name) }) })
+    out
+}
+
+/// Puts items back where they came from. Never over something that is there now.
+pub fn Trash.restore(t: Trash, items: Vec<TrashedItem>, progress: Progress) -> Outcome needs { std.os.Libc, std.tasks.Tasks, FilesSys } {
+    let out = Outcome.new()
+    for item in items {
+        if progress.cancelled() { break }
+        let from = t.item(item.name)
+        let _ = try std.os.mkdir_all(text_of(parent_of(item.original)))
+        let code = try { rename_new(from, item.original)?; 0 } catch { std.os.Errno { code } => code }
+        if code == std.os.EXDEV {
+            if look_at(item.original) is .Some(_) { code = std.os.EEXIST } else {
+                let plan = TransferPlan { kind: .Move, folder: bytes_of(parent_of(item.original)), items: [] }
+                plan.items.push(Planned { from: from.clone(), to: item.original.clone(), from_dir: item.is_dir, taken: false, taken_dir: false })
+                let did = run_transfer(plan, progress)
+                for f in did.failures { out.failures.push(f.clone()) }
+                if did.done.is_empty() { continue }
+                code = 0
+            }
+        }
+        if code != 0 {
+            out.fail(item.original, code)
+            continue
+        }
+        let _ = try std.os.unlink_bytes(t.record(item.name))
+        out.done.push(Moved { from, to: item.original.clone() })
+    }
+    out
+}
+
+/// Deletes everything in the trash for good. An item goes before its record: one that could not be deleted can still be restored.
+pub fn Trash.empty(t: Trash, progress: Progress) -> Outcome needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, FilesSys } {
+    if std.os.target() is .Windows {
+        let paths: Vec<std.bytes.Bytes> = []
+        for i in t.list() { paths.push(i.name.clone()) }
+        let out = remove_all(paths, progress)
+        for p in paths { if look_at(p) is .None { let _ = try std.os.unlink_bytes(record_of(p)) } }
+        return out
+    }
+    let l = try { read_folder(t.files)? } catch { std.os.Errno { .. } => Listing.new() }
+    let paths: Vec<std.bytes.Bytes> = []
+    for i in 0..l.len() { paths.push(child_path(t.files, l.raw(i))) }
+    let out = remove_all(paths, progress)
+    for i in 0..l.len() { if look_at(paths[i]) is .None { let _ = try std.os.unlink_bytes(t.record(l.raw(i))) } }
+    let records = try { read_folder(t.info)? } catch { std.os.Errno { .. } => Listing.new() }
+    for i in 0..records.len() {
+        let r = records.raw(i)
+        if r.len() > 10 && look_at(child_path(t.files, r[0..r.len() - 10])) is .None { let _ = try std.os.unlink_bytes(child_path(t.info, r)) }
+    }
+    out
+}

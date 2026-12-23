@@ -1,0 +1,265 @@
+/// Pictures of files: what a thumbnail and a preview show.
+namespace opah
+
+pub struct Bitmap { w: u64, h: u64, rgba: Vec<u8> }
+
+@derive(Copy, Eq)
+pub enum MediaKind { Picture, Vector, Film, Sound, Pdf, Office, Font, Comic, Text, Other }
+
+/// Pictures this program decodes itself.
+const OWN_PICTURES: [str; 10] = ["png", "jpg", "jpeg", "jpe", "gif", "webp", "bmp", "qoi", "ppm", "apng"]
+/// Pictures ffmpeg or ImageMagick decodes.
+const OTHER_PICTURES: [str; 28] = ["jxl", "avif", "heic", "heif", "tif", "tiff", "ico", "psd", "xcf", "tga", "dds", "exr", "hdr", "jp2", "j2k", "pcx", "pgm", "pbm", "pnm", "cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2", "xpm"]
+const FILMS: [str; 20] = ["mp4", "mkv", "webm", "avi", "mov", "m4v", "wmv", "flv", "mpg", "mpeg", "3gp", "ogv", "mts", "m2ts", "vob", "mxf", "asf", "rm", "f4v", "divx"]
+const SOUNDS: [str; 18] = ["mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "wma", "aiff", "aif", "ape", "alac", "mka", "oga", "ac3", "dts", "wv", "amr"]
+const OFFICE: [str; 14] = ["odt", "ods", "odp", "odg", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "ott", "ots", "otp"]
+
+fn is_one_of(list: [str], ext: str) -> bool {
+    for e in list { if e == ext { return true } }
+    false
+}
+
+/// The extension of a path in small letters, without the dot.
+pub fn ext_of(path: [u8]) -> str {
+    let leaf = leaf_of(path)
+    let b = std.bytes.Bytes.new()
+    push_lower(leaf[ext_at(leaf)..leaf.len], mut b)
+    text_of(b)
+}
+
+pub fn media_kind(ext: str) -> MediaKind {
+    if is_one_of(OWN_PICTURES, ext) || is_one_of(OTHER_PICTURES, ext) { return .Picture }
+    if is_one_of(FILMS, ext) { return .Film }
+    if is_one_of(SOUNDS, ext) { return .Sound }
+    if is_one_of(OFFICE, ext) { return .Office }
+    match ext {
+        "svg" | "svgz" => .Vector
+        "pdf" | "ai" => .Pdf
+        "ttf" | "otf" | "ttc" | "woff" | "woff2" => .Font
+        "cbz" | "cbr" | "cb7" | "cbt" | "epub" => .Comic
+        "" => .Other
+        _ => .Text
+    }
+}
+
+/// Files longer than this are not opened as pictures.
+const PICTURE_BYTES: u64 = 268435456
+const TOOL_BYTES: u64 = 268435456
+
+bundle MediaNeeds = { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, FilesSys }
+
+/// The picture inside a file made to fit a square of `side`, or None where there is none. `page` is for documents and counts from 1.
+pub fn picture_in(path: [u8], side: u64, page: u64) -> Option<Bitmap> needs { MediaNeeds } {
+    let name = text_of(path)
+    let ext = ext_of(path)
+    match media_kind(ext) {
+        .Picture => {
+            if is_one_of(OWN_PICTURES, ext) { if own_picture(path, side) is .Some(b) { return .Some(b) } }
+            foreign_picture(name, ext, side)
+        }
+        .Vector => vector_picture(path, side)
+        .Film => film_frame(name, side)
+        .Sound => {
+            let cover = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-i", "$name", "-an", "-map", "0:v:0", "-frames:v", "1", "-vf", fit_filter(side), "-c:v", "qoi", "-f", "image2pipe", "-"], TOOL_BYTES, 20)
+            if cover is .Some(data) { if decoded(data.view_of(), side) is .Some(b) { return .Some(b) } }
+            // (no picture came with it: its waves)
+            let h = std.num.max(side / 3, 32)
+            let waves = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-t", "600", "-i", "$name", "-filter_complex", "aformat=channel_layouts=mono,showwavespic=s=${side}x$h:colors=0xA78BFA", "-frames:v", "1", "-c:v", "qoi", "-pix_fmt", "rgba", "-f", "image2pipe", "-"], TOOL_BYTES, 30) ?? return .None
+            decoded(waves.view_of(), side)
+        }
+        .Pdf => pdf_page(name, side, page)
+        .Office => office_picture(path, side)
+        .Font => {
+            let data = run_tool("magick", ["-background", "none", "-fill", "#8B7CF6", "-font", "$name", "-pointsize", "96", "-gravity", "center", "label:Aa Bb\n123 &?", "-resize", "${side}x$side", "png:-"], TOOL_BYTES, 20) ?? return .None
+            decoded(data.view_of(), side)
+        }
+        .Comic => first_page(path, side)
+        .Text | .Other => .None
+    }
+}
+
+fn fit_filter(side: u64) -> str { "scale='min($side,iw)':'min($side,ih)':force_original_aspect_ratio=decrease" }
+
+/// Whole numbers of a size that fits `side` and keeps its shape.
+pub fn fitted(w: u64, h: u64, side: u64) -> (u64, u64) {
+    let most = std.num.max(w, h)
+    if most <= side || most == 0 { return (w, h) }
+    (std.num.max(1u64, w * side / most), std.num.max(1u64, h * side / most))
+}
+
+/// A picture out of its bytes, made small.
+pub fn decoded(data: [u8], side: u64) -> Option<Bitmap> {
+    let is_jpeg = data.len > 3 && data[0] == 0xFF && data[1] == 0xD8
+    let caps = image.Caps { max_pixels: 67108864 }
+    let eighths: u32 = 8
+    if is_jpeg {
+        // (a photo is many times larger than its thumbnail: it is decoded small at once)
+        if jpeg_size(data) is .Some((w, h)) {
+            let most = std.num.max(w, h)
+            for e in [1u32, 2, 4] { if most * e.to_u64() / 8 >= side { eighths = e; break } }
+        }
+    }
+    let full = try { if is_jpeg { image.jpeg_decode(data, caps, eighths)? } else { image.decode(data, caps)? } } catch { _e => return .None }
+    let (w, h) = fitted(full.w.to_u64(), full.h.to_u64(), side)
+    let small = if w == full.w.to_u64() && h == full.h.to_u64() { move full } else { try { image.resize_with_cap(full, w.to_u32(), h.to_u32(), 67108864)? } catch { _e => return .None } }
+    let image.Image { w: sw, h: sh, pixels } = move small
+    let b = Bitmap { w: sw.to_u64(), h: sh.to_u64(), rgba: move pixels }
+    let turn = if is_jpeg { exif_of(data).orientation } else { 1 }
+    .Some(if turn > 1 { upright(b, turn) } else { move b })
+}
+
+fn own_picture(path: [u8], side: u64) -> Option<Bitmap> needs { std.os.Libc, std.sys.Fs } {
+    let s = look_at(path) ?? return .None
+    if s.size > PICTURE_BYTES || s.size == 0 { return .None }
+    let data = try { std.sys.Fs.read(text_of(path))? } catch { std.sys.IoError { .. } => return .None }
+    decoded(data.view_of(), side)
+}
+
+fn foreign_picture(name: str, ext: str, side: u64) -> Option<Bitmap> needs { std.sys.Process } {
+    let by_ffmpeg = ext == "jxl" || ext == "avif" || ext == "tif" || ext == "tiff" || ext == "tga" || ext == "exr" || ext == "hdr" || ext == "pcx" || ext == "pgm" || ext == "pbm" || ext == "pnm" || is_one_of(OWN_PICTURES, ext)
+    if by_ffmpeg {
+        let data = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-i", "$name", "-frames:v", "1", "-vf", fit_filter(side), "-pix_fmt", "rgba", "-c:v", "qoi", "-f", "image2pipe", "-"], TOOL_BYTES, 30)
+        if data is .Some(d) { if decoded(d.view_of(), side) is .Some(b) { return .Some(b) } }
+    }
+    let data = run_tool("magick", ["$name[0]", "-auto-orient", "-thumbnail", "${side}x$side>", "png:-"], TOOL_BYTES, 40) ?? return .None
+    decoded(data.view_of(), side)
+}
+
+fn vector_picture(path: [u8], side: u64) -> Option<Bitmap> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let s = look_at(path) ?? return .None
+    if s.size > 33554432 { return .None }
+    let data = try { std.sys.Fs.read(text_of(path))? } catch { std.sys.IoError { .. } => return .None }
+    let text: [u8] = data.view_of()
+    // (letters, masks and style sheets are for the larger program)
+    let plain = true
+    for word in ["<text", "<style", "<mask", "<filter", "<pattern", "<clipPath", "<image", "radialGradient"] { if find_bytes(text, word) is .Some(_) { plain = false } }
+    if plain {
+        let drawn = try {
+            let v = svg.probe_svg_viewport(text, 0, 0)?
+            let (w, h) = if v.width >= v.height { (side, std.num.max(1u64, side * v.height / std.num.max(v.width, 1u64))) } else { (std.num.max(1u64, side * v.width / v.height), side) }
+            Option.Some(svg.render(text, w, h)?)
+        } catch { _e => .None }
+        if drawn is .Some(s) { return .Some(Bitmap { w: s.width, h: s.height, rgba: s.pixels.clone() }) }
+    }
+    let out = run_tool("magick", ["-background", "none", text_of(path), "-thumbnail", "${side}x$side", "png:-"], TOOL_BYTES, 30) ?? return .None
+    decoded(out.view_of(), side)
+}
+
+/// Where `word` first stands.
+pub fn find_bytes(data: [u8], word: [u8]) -> Option<u64> {
+    if word.len == 0 || data.len < word.len { return .None }
+    let at: u64 = 0
+    let last = data.len - word.len
+    while at <= last {
+        at = std.bytes.find_byte(data, at, data.len, word[0])
+        if at > last { return .None }
+        if data[at..at + word.len] == word { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// A frame a tenth into the film: the first one is often black.
+fn film_frame(name: str, side: u64) -> Option<Bitmap> needs { std.sys.Process } {
+    let length = play_seconds(name)
+    let at = length / 10
+    for from in [at, 0] {
+        let data = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-ss", "$from", "-i", "$name", "-frames:v", "1", "-an", "-sn", "-vf", fit_filter(side), "-pix_fmt", "rgba", "-c:v", "qoi", "-f", "image2pipe", "-"], TOOL_BYTES, 30)
+        if data is .Some(d) { if decoded(d.view_of(), side) is .Some(b) { return .Some(b) } }
+        if at == 0 { break }
+    }
+    .None
+}
+
+/// How long a film or a sound is, in whole seconds.
+pub fn play_seconds(name: str) -> u64 needs { std.sys.Process } {
+    let out = run_tool("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", "$name"], 4096, 15) ?? return 0
+    whole_number(text_of(out.view_of()))
+}
+
+/// The digits at the start of a text.
+pub fn whole_number(text: str) -> u64 {
+    let n: u64 = 0
+    let digits: [u8] = text
+    for b in digits {
+        if b < '0' || b > '9' || n > 100000000000000000 { break }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+fn pdf_page(name: str, side: u64, page: u64) -> Option<Bitmap> needs { std.sys.Process } {
+    let p = "${std.num.max(page, 1u64)}"
+    let out = run_tool("pdftocairo", ["-png", "-singlefile", "-f", "$p", "-l", "$p", "-scale-to", "$side", "$name", "-"], TOOL_BYTES, 30)
+    if out is .Some(d) { return decoded(d.view_of(), side) }
+    let d = run_tool("pdftoppm", ["-singlefile", "-f", "$p", "-l", "$p", "-scale-to", "$side", "$name"], TOOL_BYTES, 30) ?? return .None
+    decoded(d.view_of(), side)
+}
+
+/// Documents carry a small picture of their first page. The old ones do not; those are left without one: LibreOffice takes seconds.
+fn office_picture(path: [u8], side: u64) -> Option<Bitmap> needs { MediaNeeds } {
+    for item in ["Thumbnails/thumbnail.png", "docProps/thumbnail.jpeg", "docProps/thumbnail.png"] {
+        let data = try { read_packed(path, item)? } catch { _e => continue }
+        if decoded(data.view_of(), side) is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+/// An item of a zip that is not called one.
+fn read_packed(path: [u8], item: str) -> Vec<u8> needs { MediaNeeds } fails { ArchiveFault } {
+    let map = try { std.os.mmap_ro(text_of(path))? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+    defer shut(move map)
+    let data = map.view_of()
+    let z = read_zip(data)?
+    for i in 0..z.items.len() {
+        if z.items[i].path != item || z.items[i].size > 67108864 { continue }
+        let out: Vec<u8> = []
+        z.unpack(data, i, "", { x => { out.push_bytes(x); true } })?
+        return out
+    }
+    fail ArchiveFault.NotRead
+}
+
+/// The first picture of a comic or a book.
+fn first_page(path: [u8], side: u64) -> Option<Bitmap> needs { MediaNeeds } {
+    let is_book = ext_of(path) == "epub"
+    let items = if is_book { try { zip_items(path)? } catch { _e => return .None } } else { try { list_archive(path, "")? } catch { _e => return .None } }
+    let best = ""
+    let is_cover = false
+    for i in items {
+        if i.is_folder || i.size > 67108864 || !is_one_of(OWN_PICTURES, ext_of(i.path)) { continue }
+        let cover = is_book && find_bytes(std.text.lower(i.path), "cover") is .Some(_)
+        if best == "" || cover && !is_cover || cover == is_cover && page_before(i.path, best) {
+            best = i.path.clone()
+            is_cover = cover
+        }
+    }
+    if best == "" { return .None }
+    let data = if is_book { try { read_packed(path, best)? } catch { _e => return .None } } else { try { read_archived(path, best, 67108864, "")?.view_of().to_vec() } catch { _e => return .None } }
+    decoded(data.view_of(), side)
+}
+
+fn zip_items(path: [u8]) -> Vec<ArchiveItem> needs { MediaNeeds } fails { ArchiveFault } {
+    let map = try { std.os.mmap_ro(text_of(path))? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+    defer shut(move map)
+    read_zip(map.view_of())?.items.clone()
+}
+
+/// Numbers by their value, everything else by its bytes: "page 2" comes before "page 10".
+fn page_before(a: str, b: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if is_digit(a.byte(i)) && is_digit(b.byte(j)) {
+            let (x, y) = (whole_number(a[i..a.len()]), whole_number(b[j..b.len()]))
+            if x != y { return x < y }
+            while i < a.len() && is_digit(a.byte(i)) { i += 1 }
+            while j < b.len() && is_digit(b.byte(j)) { j += 1 }
+            continue
+        }
+        if a.byte(i) != b.byte(j) { return a.byte(i) < b.byte(j) }
+        i += 1
+        j += 1
+    }
+    a.len() - i < b.len() - j
+}

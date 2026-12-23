@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.regueiroangel.opah</id>
+  <name>Opah</name>
+  <summary>Browse, preview, convert and order your files</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.regueiroangel">
+    <name>regueiroangel</name>
+  </developer>
+  <description>
+    <p>
+      Opah is a file manager with tabs, two panes, previews and thumbnails. It is written in Blood and is a port of rustyfiles by
+      Özer Güzel, whose design it follows.
+    </p>
+    <ul>
+      <li>Copy and move with undo, the trash of the system, renaming of many items by a pattern</li>
+      <li>Previews of text, code, photos, PDF, office documents, films, sound, fonts and archives</li>
+      <li>Archives that open like folders: zip, 7z, RAR, ISO and tar, encrypted ones too</li>
+      <li>SFTP, and the network places of the desktop</li>
+      <li>Colour tags, search, duplicates, disk usage and the comparison of two folders</li>
+      <li>Converters for photos, films, sound, documents and tables</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">opah.desktop</launchable>
+  <provides>
+    <binary>opah</binary>
+    <mediatype>inode/directory</mediatype>
+  </provides>
+  <url type="homepage">https://github.com/regueiroangel/opah</url>
+  <url type="bugtracker">https://github.com/regueiroangel/opah/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>A folder of pictures with a preview</caption>
+      <image>https://raw.githubusercontent.com/regueiroangel/opah/main/docs/images/window.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-23"/>
+  </releases>
+</component>

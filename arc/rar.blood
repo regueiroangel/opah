@@ -1,0 +1,569 @@
+/// RAR archives: version 5 (and 7), and version 4, of one or more volumes, locked or not. The old codings of RAR 1.5 and 2 are not
+/// here.
+namespace opah
+
+@derive(Copy)
+struct RarPart { at: u64, size: u64, salt: [u8; 8] }
+
+/// What it takes to unpack an item.
+struct RarMember {
+    /// 0 is stored.
+    method: u64
+    solid: bool
+    newer: bool
+    version: u64
+    dict: u64
+    parts: Vec<RarPart>
+    /// It goes on in a volume that is not here.
+    is_cut: bool
+    lock: Option<Rar5Lock>
+}
+
+@derive(Copy)
+struct Rar5Lock { rounds: u64, salt: [u8; 16], iv: [u8; 16], check: Option<[u8; 12]>, keyed_sums: bool }
+
+pub struct RarArchive { items: Vec<ArchiveItem>, members: Vec<RarMember>, is_5: bool, is_solid: bool }
+
+/// "Rar!", 26, 7, and then 0 in version 4, or 1 and 0 in version 5.
+fn is_rar(b: [u8]) -> bool { b.len >= 8 && std.bytes.load_u32_be(b, 0) == 0x52617221 && b[4] == 26 && b[5] == 7 && (b[6] == 0 || b[6] == 1 && b[7] == 0) }
+
+/// `data` holds all the volumes one after the other, and `starts` tells where each begins.
+pub fn read_rar(data: [u8], starts: [u64], password: str) -> RarArchive fails { ArchiveFault } {
+    let a = RarArchive { items: [], members: [], is_5: false, is_solid: false }
+    for i in 0..starts.len {
+        let end = if i + 1 < starts.len { starts[i + 1] } else { data.len }
+        let at = starts[i]
+        if i == 0 {
+            // (a program that unpacks itself has the archive behind it)
+            let most = std.num.min<u64>(end, at + 1048576)
+            while at + 8 <= most && !is_rar(data[at..at + 8]) { at += 1 }
+            if at + 8 > most { fail ArchiveFault.NotRead }
+            a.is_5 = data[at + 6] == 1
+        }
+        if at + 8 > end { fail ArchiveFault.NotRead }
+        if a.is_5 { a.read_volume5(data[0..end], at + 8, password)? } else { a.read_volume4(data[0..end], at + 7, password)? }
+    }
+    a
+}
+
+/// A number, seven bits in each byte, the lowest first.
+fn SevenReader.leb(mut r: SevenReader) -> u64 fails { ArchiveFault } {
+    let v: u64 = 0
+    for i in 0..10 {
+        let b = r.byte()?.to_u64()
+        if i == 9 && b > 1 { fail ArchiveFault.NotRead }
+        v |= (b & 127) << (i * 7)
+        if b < 128 { return v }
+    }
+    fail ArchiveFault.NotRead
+}
+
+fn sixteen(b: [u8]) -> [u8; 16] requires b.len == 16 {
+    let a: [u8; 16] = [0; 16]
+    for i in 0..16 { a[i] = b[i] }
+    a
+}
+
+struct Rar5Keys { key: [u8; 32], sums: [u8; 32], check: [u8; 8] }
+
+/// PBKDF2, with two more stops for the key of the checksums and for the check of the password.
+fn rar5_keys(password: str, salt: [u8; 16], log: u64) -> Rar5Keys fails { ArchiveFault } {
+    if log > 24 { fail ArchiveFault.NotRead }
+    let word: [u8] = password
+    let mac = std.crypto.HmacSha256.new(word[0..std.num.min<u64>(word.len, 127)])
+    let h = mac.fork()
+    h.update(salt)
+    h.update([0u8, 0u8, 0u8, 1u8])
+    let u = h.finish()
+    let sum = u
+    let keys: [[u8; 32]; 3] = [[0; 32]; 3]
+    let rounds = (1u64 << log) - 1
+    for k in 0..3 {
+        for _i in 0..rounds {
+            let next = mac.fork()
+            next.update(u)
+            u = next.finish()
+            for j in 0..32 { sum[j] = sum[j] ^ u[j] }
+        }
+        keys[k] = sum
+        rounds = 16
+    }
+    let check: [u8; 8] = [0; 8]
+    for i in 0..32 { check[i % 8] = check[i % 8] ^ keys[2][i] }
+    Rar5Keys { key: keys[0], sums: keys[1], check }
+}
+
+/// Whether the password is the right one. A check that is itself damaged says nothing.
+fn Rar5Keys.fits(k: Rar5Keys, want: [u8; 12]) -> bool {
+    let sum = std.crypto.sha256(want[0..8])
+    if want[8..12] != sum[0..4] { return true }
+    want[0..8] == k.check
+}
+
+fn RarArchive.read_volume5(mut a: RarArchive, data: [u8], from: u64, password: str) fails { ArchiveFault } {
+    let at = from
+    let key: Option<AesKey> = .None
+    loop {
+        if at + 7 > data.len { return }
+        let head: Vec<u8> = []
+        if key is .Some(k) {
+            if at + 32 > data.len { return }
+            let iv = sixteen(data[at..at + 16])
+            at += 16
+            // (the first block tells how long the header is)
+            head.push_bytes(data[at..at + 16])
+            let b: [u8] = head.view_of_mut()
+            unlock_chain(k, iv, mut b)
+            let r = SevenReader { data: head.clone(), at: 4 }
+            let size = r.leb()?
+            let whole = (r.at + size + 15) / 16 * 16
+            if size > 2097152 || whole > data.len - at { fail ArchiveFault.WrongPassword }
+            head = data[at..at + whole].to_vec()
+            let c: [u8] = head.view_of_mut()
+            unlock_chain(k, iv, mut c)
+            at += whole
+            head.truncate(r.at + size)
+            if std.hash.crc32(head.view_of()[4..head.len()]) != std.bytes.load_u32_le(head.view_of(), 0) { fail ArchiveFault.WrongPassword }
+        } else {
+            let r = SevenReader { data: data[at..std.num.min<u64>(at + 16, data.len)].to_vec(), at: 4 }
+            let size = r.leb()?
+            if size > 2097152 || r.at + size > data.len - at { fail ArchiveFault.NotRead }
+            head = data[at..at + r.at + size].to_vec()
+            at += head.len()
+            if std.hash.crc32(head.view_of()[4..head.len()]) != std.bytes.load_u32_le(head.view_of(), 0) { fail ArchiveFault.NotRead }
+        }
+        let r = SevenReader { data: head, at: 4 }
+        let _ = r.leb()?
+        let kind = r.leb()?
+        let flags = r.leb()?
+        let extra = if flags & 1 != 0 { r.leb()? } else { 0 }
+        let size = if flags & 2 != 0 { r.leb()? } else { 0 }
+        let end = r.data.len()
+        if extra > end - r.at { fail ArchiveFault.NotRead }
+        match kind {
+            1 => {
+                let f = r.leb()?
+                if f & 4 != 0 { a.is_solid = true }
+            }
+            2 => a.read_file5(mut r, end - extra, at, size, flags)?
+            4 => {
+                let _ = r.leb()?
+                let f = r.leb()?
+                let rounds = r.byte()?.to_u64()
+                let salt = sixteen(r.bytes(16)?.view_of())
+                if password == "" { fail ArchiveFault.Locked }
+                let keys = rar5_keys(password, salt, rounds)?
+                if f & 1 != 0 {
+                    let want: [u8; 12] = [0; 12]
+                    let got = r.bytes(12)?
+                    for i in 0..12 { want[i] = got[i] }
+                    if !keys.fits(want) { fail ArchiveFault.WrongPassword }
+                }
+                key = .Some(AesKey.new(keys.key))
+            }
+            5 => return
+            _ => {}
+        }
+        if size > data.len - at {
+            // (cut short: what came before is still good)
+            return
+        }
+        at += size
+    }
+}
+
+fn RarArchive.read_file5(mut a: RarArchive, mut r: SevenReader, extra_at: u64, at: u64, size: u64, flags: u64) fails { ArchiveFault } {
+    let f = r.leb()?
+    let unpacked = r.leb()?
+    let marks = r.leb()?
+    let time: Option<i64> = if f & 2 != 0 { .Some(std.bytes.load_u32_le(r.bytes(4)?.view_of(), 0).to_i64()) } else { .None }
+    let crc: Option<u32> = if f & 4 != 0 { .Some(std.bytes.load_u32_le(r.bytes(4)?.view_of(), 0)) } else { .None }
+    let how = r.leb()?
+    let os = r.leb()?
+    let n = r.leb()?
+    let name = r.bytes(n)?
+    let version = how & 63
+    let dict = 131072u64 << ((how >> 10) & (if version == 0 { 15 } else { 31 }))
+    if version == 1 { dict += dict / 32 * ((how >> 15) & 31) }
+    let i = ArchiveItem.new(text_of(name.view_of()))
+    let m = RarMember { method: (how >> 7) & 7, solid: how & 64 != 0, newer: version == 1 && how & 0x100000 == 0, version, dict, parts: [], is_cut: flags & 0x10 != 0, lock: .None }
+    i.is_folder = f & 1 != 0
+    i.size = unpacked
+    i.packed = size
+    i.time = time
+    i.crc = crc
+    if os == 1 { i.mode = (marks & 0xffff).to_u32() }
+    r.at = extra_at
+    while r.at < r.data.len() {
+        let len = r.leb()?
+        let end = r.at + len
+        if len == 0 || end > r.data.len() { break }
+        match r.leb()? {
+            1 => {
+                let _ = r.leb()?
+                let g = r.leb()?
+                let rounds = r.byte()?.to_u64()
+                let salt = sixteen(r.bytes(16)?.view_of())
+                let iv = sixteen(r.bytes(16)?.view_of())
+                let check: Option<[u8; 12]> = .None
+                if g & 1 != 0 {
+                    let c: [u8; 12] = [0; 12]
+                    let got = r.bytes(12)?
+                    for k in 0..12 { c[k] = got[k] }
+                    check = .Some(c)
+                }
+                m.lock = .Some(Rar5Lock { rounds, salt, iv, check, keyed_sums: g & 2 != 0 })
+                i.needs_password = true
+            }
+            3 => {
+                let g = r.leb()?
+                if g & 2 != 0 {
+                    i.time = .Some(if g & 1 != 0 { std.bytes.load_u32_le(r.bytes(4)?.view_of(), 0).to_i64() } else { time_of_windows(std.bytes.load_u64_le(r.bytes(8)?.view_of(), 0)) })
+                }
+            }
+            5 => {
+                let what = r.leb()?
+                let _ = r.leb()?
+                let n = r.leb()?
+                let to = text_of(r.bytes(n)?.view_of())
+                if what == 1 || what == 2 { i.link = to } else if what == 4 || what == 5 { i.same_as = to }
+            }
+            _ => {}
+        }
+        r.at = end
+    }
+    a.add(move i, move m, RarPart { at, size, salt: [0; 8] }, flags & 8 != 0)
+}
+
+/// Adds an item, or its next part when it goes on from the volume before.
+fn RarArchive.add(mut a: RarArchive, move i: ArchiveItem, move m: RarMember, part: RarPart, goes_on: bool) {
+    let last = a.items.len()
+    if goes_on && last > 0 && a.members[last - 1].is_cut && a.items[last - 1].path == i.path {
+        a.members[last - 1].parts.push(part)
+        a.members[last - 1].is_cut = m.is_cut
+        a.items[last - 1].packed += part.size
+        // (each part has a checksum of its own bytes, and the last one that of the whole)
+        a.items[last - 1].crc = i.crc
+        return
+    }
+    if goes_on { m.is_cut = true }
+    m.parts.push(part)
+    a.members.push(m)
+    a.items.push(i)
+}
+
+fn RarArchive.read_volume4(mut a: RarArchive, data: [u8], from: u64, password: str) fails { ArchiveFault } {
+    let at = from
+    let locked = false
+    loop {
+        if at + 7 > data.len { return }
+        let head: Vec<u8> = []
+        if locked {
+            if at + 24 > data.len { return }
+            let k = rar3_key(password, data[at..at + 8])
+            let key = AesKey.new(k.key)
+            at += 8
+            head.push_bytes(data[at..at + 16])
+            let b: [u8] = head.view_of_mut()
+            unlock_chain(key, k.iv, mut b)
+            let size = std.bytes.load_u16_le(head.view_of(), 5).to_u64()
+            let whole = (size + 15) / 16 * 16
+            if size < 7 || whole > data.len - at { fail ArchiveFault.WrongPassword }
+            head = data[at..at + whole].to_vec()
+            let c: [u8] = head.view_of_mut()
+            unlock_chain(key, k.iv, mut c)
+            at += whole
+            head.truncate(size)
+        } else {
+            let size = std.bytes.load_u16_le(data, at + 5).to_u64()
+            if size < 7 || size > data.len - at { fail ArchiveFault.NotRead }
+            head = data[at..at + size].to_vec()
+            at += size
+        }
+        let h: [u8] = head.view_of()
+        let kind = h[2]
+        if (std.hash.crc32(h[2..h.len]) & 0xffff) != std.bytes.load_u16_le(h, 0).to_u32() && kind != 0x7b { fail if locked { ArchiveFault.WrongPassword } else { ArchiveFault.NotRead } }
+        let flags = std.bytes.load_u16_le(h, 3).to_u64()
+        let size: u64 = 0
+        if flags & 0x8000 != 0 || kind == 0x74 || kind == 0x7a {
+            if h.len < 11 { fail ArchiveFault.NotRead }
+            size = std.bytes.load_u32_le(h, 7).to_u64()
+        }
+        match kind {
+            0x73 => {
+                if flags & 8 != 0 { a.is_solid = true }
+                if flags & 0x80 != 0 {
+                    if password == "" { fail ArchiveFault.Locked }
+                    locked = true
+                }
+            }
+            0x74 => size = a.read_file4(h, at, size, flags)?
+            0x7b => return
+            _ => {}
+        }
+        if size > data.len - at { return }
+        at += size
+    }
+}
+
+/// Returns how much packed data follows, which is more than the plain header can tell for a big file.
+fn RarArchive.read_file4(mut a: RarArchive, h: [u8], at: u64, low: u64, flags: u64) -> u64 fails { ArchiveFault } {
+    if h.len < 32 { fail ArchiveFault.NotRead }
+    let packed = low
+    let size = std.bytes.load_u32_le(h, 11).to_u64()
+    let os = h[15]
+    let dos = std.bytes.load_u32_le(h, 20)
+    let version = h[24].to_u64()
+    let method = h[25].to_u64()
+    let n = std.bytes.load_u16_le(h, 26).to_u64()
+    let marks = std.bytes.load_u32_le(h, 28)
+    let p: u64 = 32
+    if flags & 0x100 != 0 {
+        if h.len < 40 { fail ArchiveFault.NotRead }
+        packed |= std.bytes.load_u32_le(h, 32).to_u64() << 32
+        size |= std.bytes.load_u32_le(h, 36).to_u64() << 32
+        p = 40
+    }
+    if p + n > h.len { fail ArchiveFault.NotRead }
+    let i = ArchiveItem.new(rar4_name(h[p..p + n], flags & 0x200 != 0))
+    p += n
+    let salt: [u8; 8] = [0; 8]
+    if flags & 0x400 != 0 {
+        if p + 8 > h.len { fail ArchiveFault.NotRead }
+        for k in 0..8 { salt[k] = h[p + k] }
+    }
+    i.is_folder = flags & 0xe0 == 0xe0 || version < 20 && os <= 2 && marks & 0x10 != 0
+    if !i.is_folder { i.size = size }
+    i.packed = packed
+    i.time = wall_time_of_dos(dos)
+    i.crc = .Some(std.bytes.load_u32_le(h, 16))
+    if os == 3 { i.mode = marks & 0xffff }
+    i.needs_password = flags & 4 != 0
+    let m = RarMember { method: if method > 0x30 { method - 0x30 } else { 0 }, solid: flags & 0x10 != 0, newer: false, version, dict: 4194304, parts: [], is_cut: flags & 2 != 0, lock: .None }
+    a.add(move i, move m, RarPart { at, size: packed, salt }, flags & 1 != 0)
+    packed
+}
+
+/// The name as plain bytes, or those and then a packed form of the same in UTF-16.
+fn rar4_name(raw: [u8], has_wide: bool) -> str {
+    let end = raw.len
+    if has_wide {
+        for i in 0..raw.len {
+            if raw[i] == 0 {
+                end = i
+                break
+            }
+        }
+    }
+    let wide: Vec<u8> = []
+    if end + 1 < raw.len {
+        let high = raw[end + 1]
+        let i = end + 2
+        let flags: u8 = 0
+        let bits: u64 = 0
+        while i < raw.len {
+            if bits == 0 {
+                flags = raw[i]
+                i += 1
+                bits = 8
+                if i >= raw.len { break }
+            }
+            bits -= 2
+            let b = raw[i]
+            i += 1
+            match (flags >> bits.to_u8()) & 3 {
+                0 => {
+                    wide.push(b)
+                    wide.push(0)
+                }
+                1 => {
+                    wide.push(b)
+                    wide.push(high)
+                }
+                2 => if i < raw.len {
+                    wide.push(b)
+                    wide.push(raw[i])
+                    i += 1
+                }
+                _ => {
+                    let add: u8 = 0
+                    let up: u8 = 0
+                    if b & 0x80 != 0 && i < raw.len {
+                        add = raw[i]
+                        up = high
+                        i += 1
+                    }
+                    for _k in 0..(b & 127).to_u64() + 2 {
+                        let at = wide.len() / 2
+                        if at >= end { break }
+                        wide.push(raw[at].wrapping_add(add))
+                        wide.push(up)
+                    }
+                }
+            }
+        }
+    }
+    if wide.len() > 0 { slashed(text_of_utf16(wide.view_of())) } else { slashed(raw[0..end]) }
+}
+
+/// A path written with "\\", as Windows does, with "/".
+fn slashed(path: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(path.len)
+    for b in path { out.push(if b == '\\' { '/' } else { b }) }
+    text_of(out.view_of())
+}
+
+struct Rar3Key { key: [u8; 16], iv: [u8; 16] }
+
+/// 262144 rounds over password, salt and a counter. WinRAR's old SHA-1 wrote over its input when a round filled more than one block,
+/// and the keys of long passwords depend on it.
+@overflow(wrap)
+fn rar3_key(password: str, salt: [u8]) -> Rar3Key {
+    let raw = utf16_of(password)
+    if raw.len() > 254 { raw.truncate(254) }
+    raw.push_bytes(salt)
+    let n = raw.len()
+    let h = std.crypto.Sha1.new()
+    let total: u64 = 0
+    let k = Rar3Key { key: [0; 16], iv: [0; 16] }
+    let tap: [u8; 20] = [0; 20]
+    for i in 0..262144 {
+        h.update(raw.view_of())
+        if n >= 64 {
+            let end = (total + n) & ~63u64
+            let at = (total & ~63u64) + 64
+            while at < end {
+                rewrite_block(mut raw, at - total)
+                at += 64
+            }
+        }
+        h.update([(i & 255).to_u8(), ((i >> 8) & 255).to_u8(), (i >> 16).to_u8()])
+        total += n + 3
+        if i & 16383 == 0 {
+            h.finish_into(mut tap)
+            k.iv[i >> 14] = tap[19]
+        }
+    }
+    h.finish_into(mut tap)
+    for i in 0..16 { k.key[i] = tap[i / 4 * 4 + 3 - i % 4] }
+    k
+}
+
+@overflow(wrap)
+fn rewrite_block(mut raw: Vec<u8>, at: u64) {
+    let w: [u32; 80] = [0; 80]
+    for i in 0..16 { w[i] = std.bytes.load_u32_be(raw.view_of(), at + i * 4) }
+    for i in 16..80 {
+        let v = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+        w[i] = (v << 1) | (v >> 31)
+    }
+    for i in 0..16 { for b in 0..4 { raw[at + i * 4 + b] = ((w[64 + i] >> (b * 8).to_u32()) & 255).to_u8() } }
+}
+
+/// The packed bytes of an item: as they lie there, or put together and unlocked in `kept`.
+fn RarArchive.unlock(a: RarArchive, data: [u8], i: u64, password: str, mut kept: Vec<u8>) -> bool fails { ArchiveFault } {
+    let m: view RarMember = a.members[i]
+    kept.clear()
+    if m.parts.len() == 1 && !a.items[i].needs_password { return false }
+    for p in m.parts {
+        if p.at > data.len || p.size > data.len - p.at { fail ArchiveFault.NotRead }
+        kept.push_bytes(data[p.at..p.at + p.size])
+    }
+    if !a.items[i].needs_password { return true }
+    if password == "" { fail ArchiveFault.Locked }
+    if m.lock is .Some(l) {
+        let keys = rar5_keys(password, l.salt, l.rounds)?
+        if l.check is .Some(c) { if !keys.fits(c) { fail ArchiveFault.WrongPassword } }
+        let b: [u8] = kept.view_of_mut()
+        unlock_chain(AesKey.new(keys.key), l.iv, mut b)
+        return true
+    }
+    // (a chain goes on through the volumes as long as they have one salt)
+    let at: u64 = 0
+    let k: u64 = 0
+    while k < m.parts.len() {
+        let len = m.parts[k].size
+        let salt = m.parts[k].salt
+        k += 1
+        while k < m.parts.len() && m.parts[k].salt == salt {
+            len += m.parts[k].size
+            k += 1
+        }
+        let key = rar3_key(password, salt)
+        let b: [u8] = kept.slice_mut(at, at + len)
+        unlock_chain(AesKey.new(key.key), key.iv, mut b)
+        at += len
+    }
+    true
+}
+
+/// Unpacks the items that are wanted. In a solid archive the ones before them have to be unpacked too, to no avail.
+fn unpack_rar(data: [u8], a: RarArchive, wanted: [bool], password: str, mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
+    let n = a.items.len()
+    let needed: Vec<bool> = Vec.filled(n, false)
+    let later = false
+    let total: u64 = 0
+    let dict: u64 = 65536
+    let i = n
+    while i > 0 {
+        i -= 1
+        let m: view RarMember = a.members[i]
+        if a.items[i].is_folder || m.method == 0 || a.items[i].same_as != "" || a.items[i].link != "" { continue }
+        needed[i] = wanted[i] || later
+        later = needed[i] && m.solid
+        if needed[i] {
+            total += a.items[i].size
+            dict = std.num.max<u64>(dict, m.dict)
+        }
+    }
+    if std.num.min<u64>(dict, total) > MOST_DICTIONARY { fail ArchiveFault.TooLarge }
+    let w = Window.new(dict, RAR5_MOST_FILTER, total)
+    let five = Rar5.new()
+    let three = Rar3.new()
+    let kept: Vec<u8> = []
+    for i in 0..n {
+        let it: view ArchiveItem = a.items[i]
+        let m: view RarMember = a.members[i]
+        if it.is_folder || it.same_as != "" || a.is_5 && it.link != "" {
+            if wanted[i] {
+                if !u.start(it, progress) { fail u.fault_of(.Stopped) }
+                if it.link != "" && !u.finish(progress) { fail u.fault_of(.Stopped) }
+            }
+            continue
+        }
+        if !wanted[i] && !needed[i] { continue }
+        if m.is_cut { fail ArchiveFault.NotRead }
+        let is_kept = a.unlock(data, i, password, mut kept)?
+        let part = m.parts[0]
+        if !is_kept && (part.at > data.len || part.size > data.len - part.at) { fail ArchiveFault.NotRead }
+        let src = if is_kept { kept.view_of() } else { data[part.at..part.at + part.size] }
+        if wanted[i] {
+            if !u.start(it, progress) { fail u.fault_of(.Stopped) }
+            if m.lock is .Some(l) { if l.keyed_sums { u.sum_key = .Some(rar5_keys(password, l.salt, l.rounds)?.sums) } }
+        }
+        try {
+            if m.method == 0 {
+                if src.len < it.size { fail ArchiveFault.NotRead }
+                feed_in_parts(src[0..it.size], { x => u.write(x, progress) })?
+            } else if a.is_5 {
+                if m.version > 1 { fail ArchiveFault.NotRead }
+                five.unpack(src, it.size, m.newer, m.solid, mut w, { x => !wanted[i] || u.write(x, progress) })?
+            } else {
+                if m.version < 29 { fail ArchiveFault.NotRead }
+                let more = false
+                for k in i + 1..n {
+                    if a.items[k].is_folder || a.members[k].method == 0 { continue }
+                    more = a.members[k].solid
+                    break
+                }
+                three.unpack(src, it.size, m.solid, more, mut w, { x => !wanted[i] || u.write(x, progress) })?
+            }
+            if wanted[i] && !u.finish(progress) { fail ArchiveFault.Stopped }
+        } catch {
+            e => {
+                let real = u.fault_of(e)
+                fail if it.needs_password && real is .NotRead { ArchiveFault.WrongPassword } else { real }
+            }
+        }
+    }
+}

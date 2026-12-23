@@ -1,0 +1,78 @@
+/// Colours the user gives to files and folders. They are kept in a list of this program, so that all items of a colour are found at once,
+/// and written on the file too (the attribute `user.xdg.tags`, which other file managers read) where the disk takes it.
+namespace opah
+
+pub const TAG_NAMES: [str; 7] = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Gray"]
+pub const TAG_COLOURS: [u32; 7] = [0xFF5F57, 0xFF9F0A, 0xFFD60A, 0x32D74B, 0x0A84FF, 0xBF5AF2, 0x98989D]
+
+/// One bit for each colour, by path.
+pub struct Tags { file: str, of: std.Map<str, u32> }
+
+/// `folder` is where this program keeps its data.
+pub fn Tags.load(folder: str) -> Tags needs { std.sys.Fs } {
+    let t = Tags { file: "$folder/tags", of: std.Map.new() }
+    for line in (std.sys.Fs.read_text(t.file) ?? "").lines() {
+        let at = try { line.find("\t")? } catch { std.NotFound => continue }
+        let bits = whole_number(line).to_u32()
+        if bits > 0 && bits < 128 { t.of.insert(line[at + 1..line.len()].clone().replace("%0A", "\n").replace("%25", "%"), bits) }
+    }
+    t
+}
+
+pub fn Tags.save(t: Tags) needs { std.sys.Fs, std.os.Libc } {
+    let out = ""
+    for path in t.of.keys() { out.push("${t.of.get(path) ?? 0}\t${path.replace("%", "%25").replace("\n", "%0A")}\n") }
+    let _ = try std.os.mkdir_all(text_of(parent_of(t.file)))
+    let _ = try std.sys.Fs.write_atomic(t.file, out)
+}
+
+pub fn Tags.bits(t: Tags, path: [u8]) -> u32 { if t.of.is_empty() { 0 } else { t.of.get(text_of(path)) ?? 0 } }
+
+pub fn Tags.set(mut t: Tags, path: [u8], bits: u32) needs { FilesSys } {
+    let key = text_of(path)
+    if bits == 0 { let _ = t.of.remove(key) } else { t.of.insert(key, bits) }
+    let names = ""
+    for k in 0..7 { if bits >> k.to_u32() & 1 != 0 { names.push(if names == "" { TAG_NAMES[k] } else { ",${TAG_NAMES[k]}" }) } }
+    // (a disk that takes no attributes, or a file of somebody else: the list has it)
+    set_note(path, "user.xdg.tags", if bits == 0 { "" } else { names })
+}
+
+/// Gives a colour to all items, or takes it when all have it.
+pub fn Tags.toggle(mut t: Tags, paths: [std.bytes.Bytes], colour: u64) needs { FilesSys } {
+    let bit = 1u32 << colour.to_u32()
+    let all = true
+    for p in paths { if t.bits(p) & bit == 0 { all = false } }
+    for p in paths { t.set(p, if all { t.bits(p) & ~bit } else { t.bits(p) | bit }) }
+}
+
+/// Everything of a colour.
+pub fn Tags.having(t: Tags, colour: u64) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for path in t.of.keys() { if (t.of.get(path) ?? 0) >> colour.to_u32() & 1 != 0 { out.push(bytes_of(path)) } }
+    out
+}
+
+/// Items moved: their colours go along, those of what lies in a moved folder too.
+pub fn Tags.follow(mut t: Tags, done: [Moved]) -> bool {
+    if t.of.is_empty() { return false }
+    let any = false
+    for d in done {
+        let moved: Vec<(str, str, u32)> = []
+        for path in t.of.keys() {
+            let bits = t.of.get(path) ?? 0
+            let p: [u8] = path
+            if p == d.from.view_of() { moved.push((path.clone(), text_of(d.to), bits)) } else if p.len > d.from.len() + 1 && lies_in(p, d.from) { moved.push((path.clone(), text_of(child_path(d.to, p[d.from.len() + 1..p.len])), bits)) }
+        }
+        for (old, new, bits) in moved {
+            let _ = t.of.remove(old)
+            t.of.insert(new.clone(), bits)
+            any = true
+        }
+    }
+    any
+}
+
+/// Where this program keeps what it must not lose.
+pub fn data_folder() -> str needs { std.sys.Env } {
+    "${data_home()}/opah"
+}

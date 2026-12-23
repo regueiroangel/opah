@@ -1,0 +1,263 @@
+/// Zip archives, read from where they lie: with 64-bit sizes, the compressors other programs use, and both ways of locking.
+namespace opah
+
+struct ZipMember { method: u64, header: u64, flags: u64, dos: u32, strength: u64, real_method: u64, vendor: u64 }
+
+pub struct ZipArchive { items: Vec<ArchiveItem>, members: Vec<ZipMember> }
+
+/// The upper half of code page 437, which names in old archives are in.
+const CP437: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+
+fn is_utf8(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len {
+        let (c, n) = decode(b, i)
+        if c == 0xFFFD && n == 1 { return false }
+        i += n
+    }
+    true
+}
+
+fn text_of_cp437(b: [u8]) -> str {
+    let letters: Vec<u32> = []
+    let t: [u8] = CP437
+    let i: u64 = 0
+    while i < t.len {
+        let (c, n) = decode(t, i)
+        letters.push(c)
+        i += n
+    }
+    let out = std.bytes.Bytes.new()
+    for v in b { push_letter(mut out, if v < 128 { v.to_u32() } else { letters[(v - 128).to_u64()] }) }
+    text_of(out)
+}
+
+pub fn read_zip(data: [u8]) -> ZipArchive needs { std.sys.Clock } fails { ArchiveFault } {
+    let a = ZipArchive { items: [], members: [] }
+    if data.len < 22 { fail ArchiveFault.NotRead }
+    let end = data.len - 22
+    let last = if end > 65535 { end - 65535 } else { 0 }
+    while std.bytes.load_u32_le(data, end) != CENTRAL_END {
+        if end == last { fail ArchiveFault.NotRead }
+        end -= 1
+    }
+    let count = std.bytes.load_u16_le(data, end + 10).to_u64()
+    let size = std.bytes.load_u32_le(data, end + 12).to_u64()
+    let at = std.bytes.load_u32_le(data, end + 16).to_u64()
+    let tail = end
+    if end >= 20 && std.bytes.load_u32_le(data, end - 20) == 0x07064b50 && (count == 0xffff || size == 0xffffffff || at == 0xffffffff) {
+        // (what stands before the archive, if anything does, moves everything)
+        let big = std.bytes.load_u64_le(data, end - 12)
+        if big + 56 > data.len || std.bytes.load_u32_le(data, big) != 0x06064b50 { big = if end >= 76 { end - 76 } else { 0 } }
+        if big + 56 > data.len || std.bytes.load_u32_le(data, big) != 0x06064b50 { fail ArchiveFault.NotRead }
+        count = std.bytes.load_u64_le(data, big + 32)
+        size = std.bytes.load_u64_le(data, big + 40)
+        at = std.bytes.load_u64_le(data, big + 48)
+        tail = big
+    }
+    if size > tail { fail ArchiveFault.NotRead }
+    let before = if at <= tail - size { tail - size - at } else { 0 }
+    at += before
+    if at > data.len { fail ArchiveFault.NotRead }
+    for _i in 0..count {
+        if at + 46 > data.len || std.bytes.load_u32_le(data, at) != CENTRAL_ENTRY { fail ArchiveFault.NotRead }
+        let flags = std.bytes.load_u16_le(data, at + 8).to_u64()
+        let method = std.bytes.load_u16_le(data, at + 10).to_u64()
+        let dos = std.bytes.load_u32_le(data, at + 12)
+        let packed = std.bytes.load_u32_le(data, at + 20).to_u64()
+        let plain = std.bytes.load_u32_le(data, at + 24).to_u64()
+        let name_len = std.bytes.load_u16_le(data, at + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(data, at + 30).to_u64()
+        let note_len = std.bytes.load_u16_le(data, at + 32).to_u64()
+        let marks = std.bytes.load_u32_le(data, at + 38)
+        let header = std.bytes.load_u32_le(data, at + 42).to_u64()
+        let by_unix = data[at + 5] == 3 || data[at + 5] == 19
+        let from = at + 46
+        if from + name_len + extra_len > data.len { fail ArchiveFault.NotRead }
+        let raw = data[from..from + name_len]
+        let i = ArchiveItem.new(if flags & 0x800 != 0 || is_utf8(raw) { slashed(raw) } else { slashed(bytes_of(text_of_cp437(raw))) })
+        let m = ZipMember { method, header, flags, dos, strength: 0, real_method: method, vendor: 0 }
+        i.crc = .Some(std.bytes.load_u32_le(data, at + 16))
+        i.time = time_of_dos(dos)
+        let e = from + name_len
+        let stop = e + extra_len
+        while e + 4 <= stop {
+            let id = std.bytes.load_u16_le(data, e)
+            let len = std.bytes.load_u16_le(data, e + 2).to_u64()
+            e += 4
+            if e + len > stop { break }
+            if id == 1 {
+                let p = e
+                if plain == 0xffffffff && p + 8 <= e + len {
+                    plain = std.bytes.load_u64_le(data, p)
+                    p += 8
+                }
+                if packed == 0xffffffff && p + 8 <= e + len {
+                    packed = std.bytes.load_u64_le(data, p)
+                    p += 8
+                }
+                if header == 0xffffffff && p + 8 <= e + len { m.header = std.bytes.load_u64_le(data, p) }
+            } else if id == 0x5455 && len >= 5 && data[e] & 1 != 0 {
+                i.time = .Some(std.bytes.load_u32_le(data, e + 1).to_i32().to_i64())
+            } else if id == 0x7075 && len > 5 {
+                if std.hash.crc32(raw) == std.bytes.load_u32_le(data, e + 1) { i.path = slashed(data[e + 5..e + len]) }
+            } else if id == 0x9901 && len >= 7 {
+                m.vendor = std.bytes.load_u16_le(data, e).to_u64()
+                m.strength = data[e + 4].to_u64()
+                m.real_method = std.bytes.load_u16_le(data, e + 5).to_u64()
+                // (the second version leaves the checksum out, as it tells something of the content)
+                if m.vendor == 2 { i.crc = .None }
+            }
+            e += len
+        }
+        m.header += before
+        i.size = plain
+        i.packed = packed
+        i.needs_password = flags & 1 != 0
+        if by_unix { i.mode = marks >> 16 }
+        if i.path.ends_with("/") || !by_unix && marks & 0x10 != 0 {
+            i.is_folder = true
+            let p: view str = i.path
+            let n = p.len()
+            while n > 0 && p.byte(n - 1) == '/' { n -= 1 }
+            i.path = text_of(bytes_of(p).view_of()[0..n])
+        }
+        if i.path != "" {
+            a.items.push(i)
+            a.members.push(m)
+        }
+        at = from + name_len + extra_len + note_len
+    }
+    a
+}
+
+/// The old lock of zip, which is easy to break: three numbers that every byte stirs.
+struct ZipKeys { a: u32, b: u32, c: u32 }
+
+@overflow(wrap)
+fn ZipKeys.stir(mut k: ZipKeys, v: u8) {
+    k.a = crc_step(k.a, v)
+    k.b = (k.b + (k.a & 255)) * 134775813 + 1
+    k.c = crc_step(k.c, (k.b >> 24).to_u8())
+}
+
+const CRC_TABLE: [u32; 256] = crc_table()
+
+@overflow(wrap)
+fn crc_table() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let v = i.to_u32()
+        for _k in 0..8 { v = (v >> 1) ^ (if v & 1 != 0 { 0xedb88320 } else { 0 }) }
+        t[i] = v
+    }
+    t
+}
+
+@inline fn crc_step(crc: u32, v: u8) -> u32 { (crc >> 8) ^ CRC_TABLE[((crc ^ v.to_u32()) & 255).to_u64()] }
+
+@overflow(wrap)
+fn ZipKeys.unlock(mut k: ZipKeys, mut b: [u8]) {
+    for i in 0..b.len {
+        let t = k.c | 2
+        let v = b[i] ^ ((t * (t ^ 1)) >> 8).to_u8()
+        b[i] = v
+        k.stir(v)
+    }
+}
+
+/// The keys of WinZip's lock: one for the bytes, one for their seal, and two bytes that tell a wrong password at once.
+fn zip_aes_keys(password: str, salt: [u8], key_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u8 = 1
+    while out.len() < key_len * 2 + 2 {
+        let first: Vec<u8> = salt.to_vec()
+        first.push_bytes([0u8, 0u8, 0u8, n])
+        let u = std.crypto.hmac_sha1(password, first.view_of())
+        let sum = u
+        for _i in 1..1000 {
+            u = std.crypto.hmac_sha1(password, u)
+            for k in 0..20 { sum[k] = sum[k] ^ u[k] }
+        }
+        out.push_bytes(sum)
+        n += 1
+    }
+    out
+}
+
+/// Where the packed bytes of a member are: in `data`, or unlocked in `kept` when it was locked.
+fn ZipArchive.packed_bytes(a: ZipArchive, data: [u8], i: u64, password: str, mut kept: Vec<u8>) -> (u64, u64, bool) fails { ArchiveFault } {
+    let m: view ZipMember = a.members[i]
+    let h = m.header
+    if h + 30 > data.len || std.bytes.load_u32_le(data, h) != 0x04034b50 { fail ArchiveFault.NotRead }
+    let at = h + 30 + std.bytes.load_u16_le(data, h + 26).to_u64() + std.bytes.load_u16_le(data, h + 28).to_u64()
+    let size = a.items[i].packed
+    if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+    if m.flags & 1 == 0 { return (at, size, false) }
+    if password == "" { fail ArchiveFault.Locked }
+    if m.method == 99 {
+        if m.strength < 1 || m.strength > 3 { fail ArchiveFault.NotRead }
+        let key_len = 8 + m.strength * 8
+        let salt_len = key_len / 2
+        if size < salt_len + 12 { fail ArchiveFault.NotRead }
+        let keys = zip_aes_keys(password, data[at..at + salt_len], key_len)
+        if keys.view_of()[key_len * 2..key_len * 2 + 2] != data[at + salt_len..at + salt_len + 2] { fail ArchiveFault.WrongPassword }
+        let body = data[at + salt_len + 2..at + size - 10]
+        let seal = std.crypto.hmac_sha1(keys.view_of()[key_len..key_len * 2], body)
+        if seal[0..10] != data[at + size - 10..at + size] { fail ArchiveFault.NotRead }
+        kept.push_bytes(body)
+        let b: [u8] = kept.view_of_mut()
+        count_lock(AesKey.new(keys.view_of()[0..key_len]), mut b)
+        return (0, body.len, true)
+    }
+    if size < 12 { fail ArchiveFault.NotRead }
+    let k = ZipKeys { a: 0x12345678, b: 0x23456789, c: 0x34567890 }
+    let word: [u8] = password
+    for v in word { k.stir(v) }
+    kept.push_bytes(data[at..at + size])
+    let b: [u8] = kept.view_of_mut()
+    k.unlock(mut b)
+    let crc = std.bytes.load_u32_le(data, m.header + 14)
+    if a.items[i].crc is .Some(c) { crc = c }
+    let want = if m.flags & 8 != 0 { (m.dos >> 8) & 255 } else { crc >> 24 }
+    if kept[11].to_u32() != want { fail ArchiveFault.WrongPassword }
+    (12, size - 12, true)
+}
+
+/// Unpacks one member.
+fn ZipArchive.unpack(a: ZipArchive, data: [u8], i: u64, password: str, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    let kept: Vec<u8> = []
+    let (at, size, was_locked) = a.packed_bytes(data, i, password, mut kept)?
+    let src: [u8] = if was_locked { kept.view_of()[at..at + size] } else { data[at..at + size] }
+    let plain = a.items[i].size
+    match a.members[i].real_method {
+        0 => {
+            if src.len != plain { fail ArchiveFault.NotRead }
+            feed_in_parts(src, { x => sink(x) })?
+        }
+        8 => {
+            if plain > MOST_UNPACKED { fail ArchiveFault.TooLarge }
+            let out = try { std.compress.deflate.inflate(src, std.compress.deflate.Options { max_out: plain, max_blocks: std.u64.MAX, size_hint: plain })? } catch { _e => fail ArchiveFault.NotRead }
+            if out.len() != plain { fail ArchiveFault.NotRead }
+            feed_in_parts(out.view_of(), { x => sink(x) })?
+        }
+        9 => unpack_deflate64(src, plain, { x => sink(x) })?
+        12 => {
+            let _ = unpack_bzip2(src, { x => sink(x) })?
+        }
+        14 => {
+            if src.len < 9 { fail ArchiveFault.NotRead }
+            unpack_lzma(src[9..src.len], src[4..9], plain, { x => sink(x) })?
+        }
+        93 | 20 => {
+            if plain > MOST_UNPACKED { fail ArchiveFault.TooLarge }
+            let out = try { std.compress.zstd.decompress(src, plain)? } catch { _e => fail ArchiveFault.NotRead }
+            feed_in_parts(out.view_of(), { x => sink(x) })?
+        }
+        95 => {
+            let out = try { xz.decompress_with(src, xz.Options { max_out: std.num.min<u64>(plain, MOST_UNPACKED), max_dict: MOST_DICTIONARY })? } catch { _e => fail ArchiveFault.NotRead }
+            feed_in_parts(out.view_of(), { x => sink(x) })?
+        }
+        _ => fail ArchiveFault.NotRead
+    }
+}

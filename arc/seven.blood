@@ -1,0 +1,663 @@
+/// 7z archives.
+namespace opah
+
+const SEVEN_COPY: u64 = 0
+const SEVEN_LZMA2: u64 = 0x21
+const SEVEN_LZMA: u64 = 0x030101
+const SEVEN_BCJ2: u64 = 0x0303011B
+const SEVEN_PPMD: u64 = 0x030401
+const SEVEN_DEFLATE: u64 = 0x040108
+const SEVEN_DEFLATE64: u64 = 0x040109
+const SEVEN_BZIP2: u64 = 0x040202
+const SEVEN_ZSTD: u64 = 0x04F71101
+const SEVEN_AES: u64 = 0x06F10701
+
+struct SevenCoder { id: u64, props: Vec<u8>, ins: u64, first_in: u64 }
+
+/// A folder of a 7z is not a folder: it is a graph of coders that turns some packed streams into one unpacked one.
+struct SevenFolder {
+    coders: Vec<SevenCoder>
+    /// For each input: the coder that fills it, or .None for a packed stream.
+    fed_by: Vec<Option<u64>>
+    /// For each input: which of the folder's packed streams it reads.
+    packed: Vec<u64>
+    main: u64
+    sizes: Vec<u64>
+    crc: Option<u32>
+    first_pack: u64
+    packs: u64
+}
+
+pub struct SevenArchive {
+    items: Vec<ArchiveItem>
+    folders: Vec<SevenFolder>
+    /// Where each packed stream starts, and one more for the end of the last.
+    packs: Vec<(u64, u64)>
+}
+
+/// Reads the headers, and stops at the first thing that is not there.
+struct SevenReader { data: Vec<u8>, at: u64 }
+
+fn SevenReader.byte(mut r: SevenReader) -> u8 fails { ArchiveFault } {
+    if r.at >= r.data.len() { fail ArchiveFault.NotRead }
+    r.at += 1
+    r.data[r.at - 1]
+}
+
+fn SevenReader.bytes(mut r: SevenReader, n: u64) -> Vec<u8> fails { ArchiveFault } {
+    if n > r.data.len() - r.at { fail ArchiveFault.NotRead }
+    r.at += n
+    r.data.view_of()[r.at - n..r.at].to_vec()
+}
+
+/// A number whose first byte tells how many follow.
+fn SevenReader.number(mut r: SevenReader) -> u64 fails { ArchiveFault } {
+    let first = r.byte()?.to_u64()
+    let v: u64 = 0
+    let mask: u64 = 0x80
+    for i in 0..8 {
+        if first & mask == 0 { return v | (first & (mask - 1)) << (i * 8) }
+        v |= r.byte()?.to_u64() << (i * 8)
+        mask = mask >> 1
+    }
+    v
+}
+
+/// A number of things that are listed one by one, so there cannot be more than bytes (or bits) in the header.
+fn SevenReader.count(mut r: SevenReader) -> u64 fails { ArchiveFault } {
+    let n = r.number()?
+    if n > r.data.len() * 8 { fail ArchiveFault.NotRead }
+    n
+}
+
+fn SevenReader.bits(mut r: SevenReader, n: u64) -> Vec<bool> fails { ArchiveFault } {
+    let v: Vec<bool> = Vec.with_capacity(n)
+    let b: u8 = 0
+    for i in 0..n {
+        if i % 8 == 0 { b = r.byte()? }
+        v.push(b & (0x80u8 >> (i % 8).to_u8()) != 0)
+    }
+    v
+}
+
+fn SevenReader.all_or_bits(mut r: SevenReader, n: u64) -> Vec<bool> fails { ArchiveFault } {
+    if r.byte()? != 0 { Vec.filled(n, true) } else { r.bits(n)? }
+}
+
+fn SevenReader.crcs(mut r: SevenReader, n: u64) -> Vec<Option<u32>> fails { ArchiveFault } {
+    let there = r.all_or_bits(n)?
+    let v: Vec<Option<u32>> = []
+    for t in there { v.push(if t { .Some(std.bytes.load_u32_le(r.bytes(4)?.view_of(), 0)) } else { .None }) }
+    v
+}
+
+fn SevenReader.want(mut r: SevenReader, id: u64) fails { ArchiveFault } { if r.number()? != id { fail ArchiveFault.NotRead } }
+
+struct SevenStreams { packs: Vec<(u64, u64)>, folders: Vec<SevenFolder>, counts: Vec<u64>, sizes: Vec<u64>, crcs: Vec<Option<u32>> }
+
+fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { ArchiveFault } {
+    let s = SevenStreams { packs: [], folders: [], counts: [], sizes: [], crcs: [] }
+    let id = r.number()?
+    if id == 6 {
+        let at = r.number()?.checked_add(32) ?? 0
+        let n = r.count()?
+        id = r.number()?
+        if id == 9 {
+            for _i in 0..n {
+                let size = r.number()?
+                if size > 1 << 62 || at > 1 << 62 { fail ArchiveFault.NotRead }
+                s.packs.push((at, size))
+                at += size
+            }
+            id = r.number()?
+        }
+        if id == 10 {
+            let _ = r.crcs(n)?
+            id = r.number()?
+        }
+        if id != 0 { fail ArchiveFault.NotRead }
+        id = r.number()?
+    }
+    if id == 7 {
+        r.want(11)?
+        let n = r.count()?
+        if r.byte()? != 0 { fail ArchiveFault.NotRead }
+        let pack: u64 = 0
+        for _i in 0..n {
+            let f = r.folder(pack)?
+            pack += f.packs
+            s.folders.push(f)
+        }
+        if pack > s.packs.len() { fail ArchiveFault.NotRead }
+        r.want(12)?
+        for i in 0..n {
+            for _k in 0..s.folders[i].coders.len() { s.folders[i].sizes.push(r.number()?) }
+        }
+        id = r.number()?
+        if id == 10 {
+            let crcs = r.crcs(n)?
+            for i in 0..n { s.folders[i].crc = crcs[i] }
+            id = r.number()?
+        }
+        if id != 0 { fail ArchiveFault.NotRead }
+        id = r.number()?
+    }
+    for f in s.folders { s.counts.push(1) }
+    if id == 8 {
+        id = r.number()?
+        if id == 13 {
+            for i in 0..s.folders.len() { s.counts[i] = r.count()? }
+            id = r.number()?
+        }
+        for i in 0..s.folders.len() {
+            if s.counts[i] == 0 { continue }
+            let left = s.folders[i].size()
+            for k in 1..s.counts[i] {
+                if id != 9 { fail ArchiveFault.NotRead }
+                let size = r.number()?
+                if size > left { fail ArchiveFault.NotRead }
+                s.sizes.push(size)
+                left -= size
+            }
+            s.sizes.push(left)
+        }
+        if id == 9 { id = r.number()? }
+        let open: u64 = 0
+        for i in 0..s.folders.len() { if s.counts[i] != 1 || s.folders[i].crc is .None { open += s.counts[i] } }
+        let crcs: Vec<Option<u32>> = if id == 10 { r.crcs(open)? } else { Vec.filled(open, .None) }
+        if id == 10 { id = r.number()? }
+        let k: u64 = 0
+        for i in 0..s.folders.len() {
+            if s.counts[i] == 1 && s.folders[i].crc is .Some(c) {
+                s.crcs.push(.Some(c))
+                continue
+            }
+            for _n in 0..s.counts[i] {
+                s.crcs.push(crcs[k])
+                k += 1
+            }
+        }
+        if id != 0 { fail ArchiveFault.NotRead }
+        id = r.number()?
+    } else {
+        for f in s.folders {
+            s.sizes.push(f.size())
+            s.crcs.push(f.crc)
+        }
+    }
+    if id != 0 { fail ArchiveFault.NotRead }
+    s
+}
+
+/// The size of what comes out at the end.
+fn SevenFolder.size(f: SevenFolder) -> u64 { if f.main < f.sizes.len() { f.sizes[f.main] } else { 0 } }
+
+fn SevenReader.folder(mut r: SevenReader, first_pack: u64) -> SevenFolder fails { ArchiveFault } {
+    let f = SevenFolder { coders: [], fed_by: [], packed: [], main: 0, sizes: [], crc: .None, first_pack, packs: 0 }
+    let n = r.number()?
+    if n == 0 || n > 32 { fail ArchiveFault.NotRead }
+    let ins: u64 = 0
+    for _i in 0..n {
+        let head = r.byte()?.to_u64()
+        let id: u64 = 0
+        for b in r.bytes(head & 15)? { id = ((id & 0xffffffffffffff) << 8) | b.to_u64() }
+        let many = head & 0x10 != 0
+        let c = SevenCoder { id, props: [], ins: if many { r.number()? } else { 1 }, first_in: ins }
+        // (several outputs were only ever written by a version nobody has any more)
+        if many && r.number()? != 1 || c.ins > 32 || head & 0x80 != 0 { fail ArchiveFault.NotRead }
+        if head & 0x20 != 0 {
+            let len = r.number()?
+            c.props = r.bytes(len)?
+        }
+        ins += c.ins
+        f.coders.push(c)
+    }
+    for _i in 0..ins {
+        f.fed_by.push(.None)
+        f.packed.push(0)
+    }
+    let is_used: Vec<bool> = Vec.filled(n, false)
+    for _i in 1..n {
+        let to = r.number()?
+        let from = r.number()?
+        if to >= ins || from >= n || is_used[from] || f.fed_by[to] is .Some(_) { fail ArchiveFault.NotRead }
+        f.fed_by[to] = .Some(from)
+        is_used[from] = true
+    }
+    for i in 0..n { if !is_used[i] { f.main = i } }
+    if ins < n - 1 { fail ArchiveFault.NotRead }
+    f.packs = ins - (n - 1)
+    if f.packs == 1 {
+        for i in 0..ins { if f.fed_by[i] is .None { f.packed[i] = 0 } }
+    } else {
+        for k in 0..f.packs {
+            let i = r.number()?
+            if i >= ins || f.fed_by[i] is .Some(_) { fail ArchiveFault.NotRead }
+            f.packed[i] = k
+        }
+    }
+    f
+}
+
+/// Seconds since 1970 of a Windows time.
+@overflow(wrap)
+fn time_of_windows(v: u64) -> i64 { (v / 10000000).to_i64() - 11644473600 }
+
+fn text_of_utf16(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < b.len {
+        let c = std.bytes.load_u16_le(b, i).to_u32()
+        i += 2
+        if c >= 0xd800 && c < 0xdc00 && i + 1 < b.len {
+            let d = std.bytes.load_u16_le(b, i).to_u32()
+            if d >= 0xdc00 && d < 0xe000 {
+                c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00)
+                i += 2
+            }
+        }
+        push_letter(mut out, if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+    }
+    text_of(out)
+}
+
+/// Appends one character as UTF-8.
+fn push_letter(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// The password as 7z and RAR 3 hash it.
+fn utf16_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        let (v, n) = decode(b, i)
+        i += n
+        if v >= 0x10000 {
+            out.push_u16_le((0xd800 + ((v - 0x10000) >> 10)).to_u16())
+            out.push_u16_le((0xdc00 + ((v - 0x10000) & 0x3ff)).to_u16())
+        } else {
+            out.push_u16_le(v.to_u16())
+        }
+    }
+    out
+}
+
+pub fn read_seven(data: [u8], password: str) -> SevenArchive fails { ArchiveFault } {
+    if data.len < 32 || std.bytes.load_u32_be(data, 0) != 0x377ABCAF || data[4] != 0x27 || data[5] != 0x1c { fail ArchiveFault.NotRead }
+    if std.hash.crc32(data[12..32]) != std.bytes.load_u32_le(data, 8) { fail ArchiveFault.NotRead }
+    let at = std.bytes.load_u64_le(data, 12)
+    let size = std.bytes.load_u64_le(data, 20)
+    let a = SevenArchive { items: [], folders: [], packs: [] }
+    if size == 0 { return a }
+    if at > data.len - 32 || size > data.len - 32 - at { fail ArchiveFault.NotRead }
+    let head = data[32 + at..32 + at + size].to_vec()
+    if std.hash.crc32(head.view_of()) != std.bytes.load_u32_le(data, 28) { fail ArchiveFault.NotRead }
+    let was_locked = false
+    loop {
+        let r = SevenReader { data: move head, at: 0 }
+        let id = r.number()?
+        if id == 1 {
+            // (with a wrong password the headers are noise)
+            a.read_header(mut r)?
+            return a
+        }
+        if id != 23 { fail if was_locked { ArchiveFault.WrongPassword } else { ArchiveFault.NotRead } }
+        let s = r.streams()?
+        if s.folders.len() != 1 { fail ArchiveFault.NotRead }
+        let f: view SevenFolder = s.folders[0]
+        if f.size() > 268435456 { fail ArchiveFault.TooLarge }
+        let plain: Vec<u8> = []
+        was_locked = f.is_locked()
+        try { unpack_seven_folder(data, f, s.packs.view_of(), password, { x => plain.push_bytes(x); true })? } catch { e => fail if was_locked && e is .NotRead { ArchiveFault.WrongPassword } else { e } }
+        if f.crc is .Some(c) { if std.hash.crc32(plain.view_of()) != c { fail if was_locked { ArchiveFault.WrongPassword } else { ArchiveFault.NotRead } } }
+        head = move plain
+    }
+}
+
+fn SevenFolder.is_locked(f: SevenFolder) -> bool {
+    for c in f.coders { if c.id == SEVEN_AES { return true } }
+    false
+}
+
+fn SevenArchive.read_header(mut a: SevenArchive, mut r: SevenReader) fails { ArchiveFault } {
+    let id = r.number()?
+    if id == 2 {
+        // (properties of the archive, which nobody writes)
+        loop {
+            if r.number()? == 0 { break }
+            let n = r.number()?
+            let _ = r.bytes(n)?
+        }
+        id = r.number()?
+    }
+    if id == 3 {
+        let _ = r.streams()?
+        id = r.number()?
+    }
+    let s = SevenStreams { packs: [], folders: [], counts: [], sizes: [], crcs: [] }
+    if id == 4 {
+        s = r.streams()?
+        id = r.number()?
+    }
+    if id == 5 {
+        let n = r.count()?
+        let names: Vec<str> = []
+        let is_empty: Vec<bool> = Vec.filled(n, false)
+        let is_file: Vec<bool> = []
+        let times: Vec<Option<i64>> = Vec.filled(n, .None)
+        let marks: Vec<u32> = Vec.filled(n, 0u32)
+        loop {
+            let kind = r.number()?
+            if kind == 0 { break }
+            let size = r.number()?
+            let end = r.at.saturating_add(size)
+            if end > r.data.len() { fail ArchiveFault.NotRead }
+            match kind {
+                14 => {
+                    is_empty = r.bits(n)?
+                    let k: u64 = 0
+                    for e in is_empty { if e { k += 1 } }
+                    is_file = Vec.filled(k, false)
+                }
+                15 => is_file = r.bits(is_file.len())?
+                17 => if r.byte()? == 0 {
+                    let from = r.at
+                    for _i in 0..n {
+                        let at = r.at
+                        loop {
+                            if at + 2 > end { fail ArchiveFault.NotRead }
+                            if r.data[at] == 0 && r.data[at + 1] == 0 { break }
+                            at += 2
+                        }
+                        names.push(text_of_utf16(r.data.view_of()[r.at..at]))
+                        r.at = at + 2
+                    }
+                }
+                20 => {
+                    let there = r.all_or_bits(n)?
+                    if r.byte()? == 0 { for i in 0..n { if there[i] { times[i] = .Some(time_of_windows(std.bytes.load_u64_le(r.bytes(8)?.view_of(), 0))) } } }
+                }
+                21 => {
+                    let there = r.all_or_bits(n)?
+                    if r.byte()? == 0 { for i in 0..n { if there[i] { marks[i] = std.bytes.load_u32_le(r.bytes(4)?.view_of(), 0) } } }
+                }
+                _ => {}
+            }
+            r.at = end
+        }
+        if names.len() != n { fail ArchiveFault.NotRead }
+        let folder: u64 = 0
+        let in_folder: u64 = 0
+        let stream: u64 = 0
+        let place: u64 = 0
+        let empty: u64 = 0
+        for i in 0..n {
+            let it = ArchiveItem.new(names[i].clone())
+            it.time = times[i]
+            if marks[i] & 0x8000 != 0 { it.mode = marks[i] >> 16 }
+            if is_empty[i] {
+                it.is_folder = !(empty < is_file.len() && is_file[empty])
+                empty += 1
+                it.unit = std.u64.MAX
+            } else {
+                while folder < s.folders.len() && in_folder == s.counts[folder] {
+                    folder += 1
+                    in_folder = 0
+                    place = 0
+                }
+                if folder == s.folders.len() || stream >= s.sizes.len() { fail ArchiveFault.NotRead }
+                it.size = s.sizes[stream]
+                it.crc = s.crcs[stream]
+                it.unit = folder
+                it.at = place
+                it.needs_password = s.folders[folder].is_locked()
+                if in_folder == 0 {
+                    let f: view SevenFolder = s.folders[folder]
+                    for k in f.first_pack..f.first_pack + f.packs { it.packed += s.packs[k].1 }
+                }
+                place += it.size
+                in_folder += 1
+                stream += 1
+            }
+            if marks[i] & 0x10 != 0 && is_empty[i] { it.is_folder = true }
+            a.items.push(it)
+        }
+    }
+    a.folders = move s.folders
+    a.packs = move s.packs
+}
+
+fn branch_of(id: u64, props: [u8]) -> Option<BranchKind> {
+    match id {
+        3 => .Some(.Delta { step: if props.len > 0 { props[0].to_u64() + 1 } else { 1 } })
+        4 | 0x03030103 => .Some(.X86)
+        5 | 0x03030205 => .Some(.Ppc)
+        7 | 0x03030501 => .Some(.Arm)
+        8 | 0x03030701 => .Some(.Thumb)
+        9 | 0x03030805 => .Some(.Sparc)
+        10 => .Some(.Arm64)
+        _ => .None
+    }
+}
+
+/// Unpacks one folder. The filters at its end run on what comes by; whatever has several inputs, or is locked, is put together in
+/// memory.
+fn unpack_seven_folder(data: [u8], f: SevenFolder, packs: [(u64, u64)], password: str, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    let filters: Vec<BranchFilter> = []
+    let c = f.main
+    loop {
+        let Some(kind) = branch_of(f.coders[c].id, f.coders[c].props.view_of()) else { break }
+        filters.push(BranchFilter.new(kind))
+        let Some(from) = f.fed_by[f.coders[c].first_in] else {
+            c = std.u64.MAX
+            break
+        }
+        c = from
+        if filters.len() > 32 { fail ArchiveFault.NotRead }
+    }
+    // (the last filter in the graph is the first the bytes come through)
+    filters.reverse()
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    let size = if c == std.u64.MAX { f.size() } else { f.sizes[c] }
+    let done: u64 = 0
+    let pipe = 0u64
+    run_seven_coder(data, f, packs, c, password, { x =>
+        if filters.len() == 0 { sink(x) } else {
+            done += x.len
+            a.clear()
+            a.push_bytes(x)
+            for i in 0..filters.len() {
+                b.clear()
+                filters[i].feed(a.view_of(), done == size, mut b)
+                std.mem.swap(mut a, mut b)
+            }
+            a.len() == 0 || sink(a.view_of())
+        }
+    })?
+}
+
+/// The input `i` of the folder as one piece.
+fn seven_input(data: [u8], f: SevenFolder, packs: [(u64, u64)], i: u64, password: str) -> Vec<u8> fails { ArchiveFault } {
+    if f.fed_by[i] is .Some(from) {
+        if f.sizes[from] > MOST_UNPACKED { fail ArchiveFault.TooLarge }
+        let out: Vec<u8> = Vec.with_capacity(std.num.min<u64>(f.sizes[from], 1u64 << 28))
+        // (a filter in the middle of a graph runs over the whole piece)
+        if branch_of(f.coders[from].id, f.coders[from].props.view_of()) is .Some(kind) {
+            let whole = seven_input(data, f, packs, f.coders[from].first_in, password)?
+            let filter = BranchFilter.new(kind)
+            filter.feed(whole.view_of(), true, mut out)
+        } else {
+            run_seven_coder(data, f, packs, from, password, { x => out.push_bytes(x); true })?
+        }
+        return out
+    }
+    let (at, size) = packs[f.first_pack + f.packed[i]]
+    if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+    data[at..at + size].to_vec()
+}
+
+fn run_seven_coder(data: [u8], f: SevenFolder, packs: [(u64, u64)], c: u64, password: str, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    let input = if c == std.u64.MAX { f.coders.len() } else { f.coders[c].first_in }
+    if c != std.u64.MAX && f.coders[c].id == SEVEN_BCJ2 {
+        if f.coders[c].ins != 4 { fail ArchiveFault.NotRead }
+        let main = seven_input(data, f, packs, input, password)?
+        let calls = seven_input(data, f, packs, input + 1, password)?
+        let jumps = seven_input(data, f, packs, input + 2, password)?
+        let real = seven_input(data, f, packs, input + 3, password)?
+        unpack_bcj2(main.view_of(), calls.view_of(), jumps.view_of(), real.view_of(), f.sizes[c], { x => sink(x) })?
+        return
+    }
+    // A filter that reads a packed stream itself has no coder before it.
+    if c == std.u64.MAX {
+        for i in 0..f.fed_by.len() {
+            if f.fed_by[i] is .None {
+                let (at, size) = packs[f.first_pack + f.packed[i]]
+                if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+                feed_in_parts(data[at..at + size], { x => sink(x) })?
+                return
+            }
+        }
+        fail ArchiveFault.NotRead
+    }
+    if f.fed_by[input] is .Some(_) {
+        let src = seven_input(data, f, packs, input, password)?
+        unpack_seven_coder(src.view_of(), f.coders[c], f.sizes[c], password, { x => sink(x) })?
+    } else {
+        let (at, size) = packs[f.first_pack + f.packed[input]]
+        if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+        unpack_seven_coder(data[at..at + size], f.coders[c], f.sizes[c], password, { x => sink(x) })?
+    }
+}
+
+fn feed_in_parts(data: [u8], sink: |[u8]| -> bool) fails { ArchiveFault } {
+    let at: u64 = 0
+    while at < data.len {
+        let n = std.num.min<u64>(1048576, data.len - at)
+        if !sink(data[at..at + n]) { fail ArchiveFault.Stopped }
+        at += n
+    }
+}
+
+fn unpack_seven_coder(src: [u8], c: SevenCoder, size: u64, password: str, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    let props: [u8] = c.props.view_of()
+    match c.id {
+        SEVEN_COPY => {
+            if src.len < size { fail ArchiveFault.NotRead }
+            feed_in_parts(src[0..size], { x => sink(x) })?
+        }
+        SEVEN_LZMA => unpack_lzma(src, props, size, { x => sink(x) })?
+        SEVEN_LZMA2 => {
+            if props.len < 1 { fail ArchiveFault.NotRead }
+            unpack_lzma2(src, props[0], size, { x => sink(x) })?
+        }
+        SEVEN_PPMD => unpack_ppmd(src, props, size, { x => sink(x) })?
+        SEVEN_BZIP2 => {
+            let _ = unpack_bzip2(src, { x => sink(x) })?
+        }
+        SEVEN_DEFLATE => {
+            if size > MOST_UNPACKED { fail ArchiveFault.TooLarge }
+            let plain = try { std.compress.deflate.inflate(src, std.compress.deflate.Options { max_out: size })? } catch { _e => fail ArchiveFault.NotRead }
+            if plain.len() != size { fail ArchiveFault.NotRead }
+            feed_in_parts(plain.view_of(), { x => sink(x) })?
+        }
+        SEVEN_DEFLATE64 => unpack_deflate64(src, size, { x => sink(x) })?
+        SEVEN_ZSTD => {
+            if size > MOST_UNPACKED { fail ArchiveFault.TooLarge }
+            let plain = try { std.compress.zstd.decompress(src, size)? } catch { _e => fail ArchiveFault.NotRead }
+            if plain.len() != size { fail ArchiveFault.NotRead }
+            feed_in_parts(plain.view_of(), { x => sink(x) })?
+        }
+        SEVEN_AES => {
+            if password == "" { fail ArchiveFault.Locked }
+            let plain = src[0..src.len & ~15u64].to_vec()
+            if props.len < 2 { fail ArchiveFault.NotRead }
+            let a = props[0].to_u64()
+            let b = props[1].to_u64()
+            let salt_size = (a >> 7) + (b >> 4)
+            let iv_size = ((a >> 6) & 1) + (b & 15)
+            if props.len < 2 + salt_size + iv_size || iv_size > 16 || (a & 63) > 24 && (a & 63) != 63 { fail ArchiveFault.NotRead }
+            let iv: [u8; 16] = [0; 16]
+            for i in 0..iv_size { iv[i] = props[2 + salt_size + i] }
+            let key = seven_key(password, props[2..2 + salt_size], a & 63)
+            let bytes: [u8] = plain.view_of_mut()
+            unlock_chain(AesKey.new(key), iv, mut bytes)
+            if plain.len() < size { fail ArchiveFault.NotRead }
+            feed_in_parts(plain.view_of()[0..size], { x => sink(x) })?
+        }
+        _ => fail ArchiveFault.NotRead
+    }
+}
+
+/// The key is a hash of the password and a counter, over and over, so that guessing takes time.
+fn seven_key(password: str, salt: [u8], rounds: u64) -> [u8; 32] {
+    let one: Vec<u8> = salt.to_vec()
+    one.push_bytes(utf16_of(password).view_of())
+    if rounds == 63 {
+        let k: [u8; 32] = [0; 32]
+        for i in 0..std.num.min<u64>(32, one.len()) { k[i] = one[i] }
+        return k
+    }
+    let step = one.len() + 8
+    let many: Vec<u8> = []
+    let batch = std.num.min<u64>(256, 1u64 << rounds)
+    for _i in 0..batch {
+        many.push_bytes(one.view_of())
+        many.push_u64_le(0)
+    }
+    let h = std.crypto.Sha256.new()
+    let n: u64 = 0
+    while n < 1u64 << rounds {
+        for i in 0..batch {
+            let b: [u8] = many.view_of_mut()
+            std.bytes.store_u64_le_slice(mut b, i * step + step - 8, n + i)
+        }
+        h.update(many.view_of())
+        n += batch
+    }
+    h.finish()
+}
+
+/// Unpacks the items that are wanted.
+fn unpack_seven(data: [u8], a: SevenArchive, wanted: [bool], password: str, mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
+    let by_folder: Vec<Vec<u64>> = []
+    for _f in a.folders { by_folder.push([]) }
+    for i in 0..a.items.len() {
+        if !wanted[i] { continue }
+        if a.items[i].unit == std.u64.MAX {
+            if !u.start(a.items[i], progress) || !a.items[i].is_folder && !u.finish(progress) { fail u.fault_of(.Stopped) }
+        } else {
+            by_folder[a.items[i].unit].push(i)
+        }
+    }
+    for f in 0..a.folders.len() {
+        if by_folder[f].len() == 0 { continue }
+        let cut = Cutter.new(by_folder[f].clone())
+        let locked = a.folders[f].is_locked()
+        try {
+            unpack_seven_folder(data, a.folders[f], a.packs.view_of(), password, { x => cut.feed(a.items.view_of(), x, mut u, progress) })?
+        } catch {
+            e => if !(e is .Stopped && u.fault is .None && cut.is_done()) {
+                let real = u.fault_of(e)
+                fail if locked && real is .NotRead { ArchiveFault.WrongPassword } else { real }
+            }
+        }
+        if !cut.is_done() { fail ArchiveFault.NotRead }
+    }
+}

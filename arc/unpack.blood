@@ -1,0 +1,209 @@
+/// What every kind of archive has in common: the items it holds, and the writer that puts them on the disk.
+namespace opah
+
+pub struct ArchiveItem {
+    /// With "/" between the parts, and none at the end.
+    path: str
+    is_folder: bool
+    size: u64
+    packed: u64
+    /// Seconds since 1970.
+    time: Option<i64>
+    /// As Unix has them; 0 where the archive does not say.
+    mode: u32
+    /// Where a symbolic link leads. (Some formats keep that as the content of the item.)
+    link: str
+    /// The item earlier in the archive this one is another name of.
+    same_as: str
+    needs_password: bool
+    crc: Option<u32>
+    /// Which piece of packed data holds it, and where it starts in there. What that means is up to the format.
+    unit: u64
+    at: u64
+}
+
+fn ArchiveItem.new(move path: str) -> ArchiveItem {
+    ArchiveItem { path, is_folder: false, size: 0, packed: 0, time: .None, mode: 0, link: "", same_as: "", needs_password: false, crc: .None, unit: 0, at: 0 }
+}
+
+fn ArchiveItem.is_link(i: ArchiveItem) -> bool { i.link != "" || i.mode & S_IFMT == 0xA000 }
+
+const UNPACK_CHUNK: u64 = 1048576
+
+/// Writes the items of an archive below a folder, or keeps one of them in memory. A closure cannot fail, so the first fault is kept
+/// here and `write` answers false from then on.
+pub struct Unpacker {
+    root: std.bytes.Bytes
+    /// Keeps what it gets in `pending` and writes nothing.
+    in_memory: bool
+    /// At most this many bytes are kept in memory, the rest is let go.
+    most: u64
+    fault: Option<ArchiveFault>
+    made: std.Map<str, bool>
+    /// Somebody made the folders before.
+    has_folders: bool
+    links: Vec<LinkToMake>
+    /// The file that is being written, empty between two files.
+    to: std.bytes.Bytes
+    path: str
+    is_link: bool
+    mode: u32
+    time: Option<i64>
+    is_new: bool
+    pending: std.bytes.Bytes
+    crc: u32
+    want_crc: Option<u32>
+    /// RAR 5 mixes this into the checksums of locked items.
+    sum_key: Option<[u8; 32]>
+}
+
+pub fn Unpacker.new(move root: std.bytes.Bytes) -> Unpacker {
+    Unpacker { root, in_memory: false, most: 0, fault: .None, made: std.Map.new(), has_folders: false, links: [], to: std.bytes.Bytes.new(), path: "", is_link: false, mode: 0, time: .None, is_new: false, pending: std.bytes.Bytes.new(), crc: 0, want_crc: .None, sum_key: .None }
+}
+
+/// Starts an item. A folder is done with that. False when nothing more is wanted.
+fn Unpacker.start(mut u: Unpacker, i: ArchiveItem, progress: Progress) -> bool needs { std.os.Libc } {
+    if u.fault is .Some(_) { return false }
+    try { u.begin(i, progress)?; true } catch { e => { u.fault = .Some(e); false } }
+}
+
+fn Unpacker.begin(mut u: Unpacker, i: ArchiveItem, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
+    if progress.cancelled() { fail ArchiveFault.Unreadable { code: ECANCELED } }
+    u.path = i.path.clone()
+    u.want_crc = i.crc
+    u.sum_key = .None
+    u.crc = 0
+    u.pending.clear()
+    if u.in_memory { return }
+    if !stays_inside(i.path) { fail ArchiveFault.Outside }
+    let to = child_path(u.root, i.path)
+    if i.is_folder {
+        make_parents(to, mut u.made)?
+        return
+    }
+    if !u.has_folders { make_parents(parent_of(to), mut u.made)? }
+    if i.same_as != "" {
+        if !stays_inside(i.same_as) { fail ArchiveFault.Outside }
+        try { std.os.link(text_of(child_path(u.root, i.same_as)), text_of(to))? } catch { std.os.Errno { code } => fail ArchiveFault.Unreadable { code } }
+        return
+    }
+    u.is_link = i.is_link()
+    if i.link != "" {
+        u.pending.push_str(i.link)
+    }
+    u.to = to
+    u.mode = if i.mode & 0o777 == 0 { 0o644 } else { i.mode & 0o777 | 0o200 }
+    u.time = i.time
+    u.is_new = true
+}
+
+/// The next bytes of the item.
+fn Unpacker.write(mut u: Unpacker, data: [u8], progress: Progress) -> bool needs { std.os.Libc } {
+    if u.fault is .Some(_) { return false }
+    if u.want_crc is .Some(_) { u.crc = std.hash.crc32_from(u.crc, data) }
+    if u.in_memory {
+        let room = if u.pending.len() < u.most { u.most - u.pending.len() } else { 0 }
+        u.pending.push_bytes(data[0..std.num.min<u64>(room, data.len)])
+        return true
+    }
+    progress.add(0, data.len)
+    if u.to.is_empty() { return true }
+    u.pending.push_bytes(data)
+    if u.is_link || u.pending.len() < UNPACK_CHUNK { return true }
+    try { u.flush()?; !progress.cancelled() } catch { e => { u.fault = .Some(e); false } }
+}
+
+/// Ends an item: its checksum has to fit.
+fn Unpacker.finish(mut u: Unpacker, progress: Progress) -> bool needs { std.os.Libc } {
+    if u.fault is .Some(_) { return false }
+    if u.want_crc is .Some(want) {
+        if u.sum_key is .Some(k) {
+            let c = u.crc
+            let mac = std.crypto.hmac_sha256(k, [(c & 255).to_u8(), ((c >> 8) & 255).to_u8(), ((c >> 16) & 255).to_u8(), (c >> 24).to_u8()])
+            u.crc = 0
+            for i in 0..8 { u.crc = u.crc ^ std.bytes.load_u32_le(mac, i * 4) }
+        }
+        if u.crc != want {
+            u.fault = .Some(.NotRead)
+            return false
+        }
+    }
+    u.want_crc = .None
+    if u.in_memory { return true }
+    if u.is_link && !u.to.is_empty() {
+        let target = text_of(u.pending)
+        if !link_stays_inside(u.path, target) {
+            u.fault = .Some(.Outside)
+            return false
+        }
+        u.links.push(LinkToMake { path: u.to.clone(), target })
+        u.is_link = false
+    } else {
+        try { u.flush()? } catch { e => { u.fault = .Some(e); return false } }
+    }
+    u.to.clear()
+    u.pending.clear()
+    progress.add(1, 0)
+    true
+}
+
+/// Writes what there is of the open file.
+fn Unpacker.flush(mut u: Unpacker) needs { std.os.Libc } fails { ArchiveFault } {
+    if u.to.is_empty() || u.pending.is_empty() && !u.is_new { return }
+    let how = if u.is_new { std.os.O_CREAT | std.os.O_EXCL } else { std.os.O_APPEND }
+    try {
+        let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer let_go(move cwd)
+        let fd = cwd.open_at_bytes(u.to, std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | how, u.mode)?
+        defer close_file(move fd)
+        std.os.write_raw_all(fd.borrow().raw_fd(), u.pending)?
+        // (after every write, as each one moves the time)
+        set_file_time(fd.borrow().raw_fd(), u.time)
+    } catch {
+        std.os.Errno { code } => fail ArchiveFault.Unreadable { code }
+    }
+    u.is_new = false
+    u.pending.clear()
+}
+
+/// The end of the archive: `e` is what the decoder reported, if it did. The writer knows better what went wrong when it was the one
+/// that stopped.
+fn Unpacker.fault_of(u: Unpacker, e: ArchiveFault) -> ArchiveFault { if u.fault is .Some(f) { f.clone() } else { e.clone() } }
+
+/// A run of items that lie one after the other in one stream of unpacked bytes. It cuts the stream into the items.
+struct Cutter { items: Vec<u64>, next: u64, left: u64, place: u64, open: bool }
+
+/// `items` are indexes of `all`, in the order of the stream.
+fn Cutter.new(move items: Vec<u64>) -> Cutter { Cutter { items, next: 0, left: 0, place: 0, open: false } }
+
+/// Hands `data` on. False when all the wanted items are done, or on a fault.
+fn Cutter.feed(mut c: Cutter, all: [ArchiveItem], data: [u8], mut u: Unpacker, progress: Progress) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    loop {
+        if !c.open {
+            if c.next == c.items.len() { return false }
+            let i: view ArchiveItem = all[c.items[c.next]]
+            // (what lies between two wanted items is not wanted)
+            if c.place < i.at {
+                let skip = std.num.min<u64>(i.at - c.place, data.len - at)
+                c.place += skip
+                at += skip
+                if c.place < i.at { return true }
+            }
+            if !u.start(i, progress) { return false }
+            c.left = i.size
+            c.open = true
+        }
+        let n = std.num.min<u64>(c.left, data.len - at)
+        if n > 0 && !u.write(data[at..at + n], progress) { return false }
+        at += n
+        c.place += n
+        c.left -= n
+        if c.left > 0 { return true }
+        if !u.finish(progress) { return false }
+        c.open = false
+        c.next += 1
+    }
+}
+
+fn Cutter.is_done(c: Cutter) -> bool { !c.open && c.next == c.items.len() }

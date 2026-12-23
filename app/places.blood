@@ -1,0 +1,267 @@
+/// The sidebar's places, and the settings that outlive the window.
+namespace opah
+
+/// The user's own folders, by the names the desktop has for them.
+const USER_FOLDERS: [(str, str, Line); 6] = [("DESKTOP", "Desktop", .Monitor), ("DOWNLOAD", "Downloads", .Download), ("DOCUMENTS", "Documents", .FileText), ("PICTURES", "Pictures", .Image), ("MUSIC", "Music", .Music), ("VIDEOS", "Videos", .Video)]
+
+/// Where the user's folders are: the place in [[USER_FOLDERS]] and the path. One that is not used is left out.
+fn user_folders() -> Vec<(u64, str)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let out: Vec<(u64, str)> = []
+    let home = home_folder()
+    let dirs = std.sys.Fs.read_text("${config_folder()}/user-dirs.dirs") ?? ""
+    for k in 0..USER_FOLDERS.len() {
+        let (name, plain, _) = USER_FOLDERS[k]
+        let path = ""
+        let start = "XDG_${name}_DIR=\""
+        for line in dirs.lines() {
+            if !line.starts_with(start) || !line.ends_with("\"") || line.len() <= start.len() { continue }
+            let kept = line[start.len()..line.len() - 1].clone()
+            path = kept.replace("$$HOME", home)
+        }
+        // (macOS and Windows have them under these names)
+        if path == "" { path = "$home/${if plain == "Videos" && std.os.target() is .MacOs { "Movies" } else { plain }}" }
+        // (a folder that is not used points at the home folder)
+        if path == home || path == "$home/" || !is_a_folder(bytes_of(path)) { continue }
+        out.push((k, path))
+    }
+    out
+}
+
+/// All the sidebar shows, from the top.
+pub fn find_places(s: Settings) -> Vec<Place> needs { std.sys.Env, std.sys.Fs, std.os.Libc, FilesSys, Words } {
+    let out: Vec<Place> = [plain_place(tr("Home"), "home:", .House, .Top)]
+    let own = user_folders()
+    for path in s.pins {
+        let label = text_of(leaf_of(path))
+        let line: Line = .Folder
+        for (k, p) in own { if p == path {
+            line = USER_FOLDERS[k].2
+            // (named as the user's language has it, unless the folder is called otherwise)
+            if label == USER_FOLDERS[k].1 { label = tr(label) }
+        } }
+        if is_remote(path) { line = .Server }
+        out.push(plain_place(label, path, line, .Pinned))
+    }
+    for (label, path) in volumes() {
+        let p = plain_place(if label == "" { tr("Local Disk") } else { label }, path, if path.starts_with("/run/media/") || path.starts_with("/media/") { .Usb } else { .HardDrive }, .Drives)
+        p.used = 0.0
+        if room_on(bytes_of(path)) is .Some((free, size)) {
+            p.free = free
+            p.size = size
+            p.used = if size > 0 { (size - free).to_f32() / size.to_f32() } else { 0.0 }
+        }
+        out.push(p)
+    }
+    for url in s.servers { out.push(plain_place(server_label(url), url, .Server, .Network)) }
+    for (label, path) in shares() { out.push(plain_place(label, path, .Network, .Network)) }
+    for k in 0..TAG_NAMES.len() {
+        let p = plain_place(tr(TAG_NAMES[k]), "tag:$k", .Tag, .Tags)
+        p.tint = TAG_COLOURS[k]
+        out.push(p)
+    }
+    out.push(plain_place(tr("Trash"), "", .Trash, .Bin))
+    out
+}
+
+fn plain_place(label: str, path: str, line: Line, group: Group) -> Place { Place { label: label.clone(), path: bytes_of(path), line, group, used: -1.0, free: 0, size: 0, tint: 0 } }
+
+/// "me@host" or "host/folder".
+fn server_label(url: str) -> str {
+    let at = try { url.find("://")? } catch { std.NotFound => return url.clone() }
+    let rest = url[at + 3..url.len()].clone()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    rest
+}
+
+/// The disks: a name ("" for the one the system is on) and where each stands.
+fn volumes() -> Vec<(str, str)> needs { std.sys.Fs, std.os.Libc, FilesSys } {
+    if std.os.target() is .Windows { return win_volumes() }
+    let out: Vec<(str, str)> = [("", "/")]
+    if std.os.target() is .MacOs {
+        for entry in std.sys.Fs.list("/Volumes") ?? [] { let name = entry.name.clone(); if name != "." && name != ".." && !name.starts_with("Macintosh") { out.push((name.clone(), "/Volumes/$name")) } }
+        return out
+    }
+    for line in (std.sys.Fs.read_text("/proc/mounts") ?? "").lines() {
+        let parts: Vec<str> = []
+        for p in line.split(" ") { parts.push(p.clone()) }
+        if parts.len() < 2 { continue }
+        let at = parts[1].replace("\\040", " ")
+        if at.starts_with("/run/media/") || at.starts_with("/media/") || at.starts_with("/mnt/") { out.push((text_of(leaf_of(at)), at)) }
+    }
+    out
+}
+
+/// Folders of other machines that the desktop has mounted.
+fn shares() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let base = "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run"}/gvfs"
+    for entry in std.sys.Fs.list(base) ?? [] {
+        let name = entry.name.clone()
+        if name.starts_with(".") { continue }
+        // "smb-share:server=nas,share=films"
+        let label = ""
+        let start: u64 = 0
+        for k in 0..name.len() + 1 { if k == name.len() || name.byte(k) == ',' || name.byte(k) == ':' {
+            let part = name[start..k].clone()
+            start = k + 1
+            let eq = try { part.find("=")? } catch { std.NotFound => continue }
+            let what = part[0..eq].clone()
+            if what == "server" || what == "host" || what == "share" { label = if label == "" { part[eq + 1..part.len()].clone() } else { "${part[eq + 1..part.len()]} · $label" } }
+        } }
+        out.push((if label == "" { name.clone() } else { label }, "$base/$name"))
+    }
+    out
+}
+
+/// Whether a path leads to a folder, links followed.
+pub fn is_a_folder(path: [u8]) -> bool needs { std.os.Libc } {
+    if !is_absolute(path) { return false }
+    try {
+        let d = std.os.DirFd.open_dir_bytes(path)?
+        (move d).close_quiet()
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// A path that goes into an archive: the archive, and the folder inside it.
+pub fn split_archive(path: [u8]) -> Option<(std.bytes.Bytes, str)> needs { std.os.Libc } {
+    if !is_absolute(path) { return .None }
+    let end = path.len
+    while end > top_len(path) {
+        if look_at(path[0..end]) is .Some(s) {
+            if !is_regular(s) && !is_symlink(s) || archive_kind(leaf_of(path[0..end])) is .None { return .None }
+            return .Some((bytes_of(path[0..end]), if end < path.len { text_of(path[end + 1..path.len]) } else { "" }))
+        }
+        end = parent_of(path[0..end]).len
+    }
+    .None
+}
+
+/// The modified date of a folder, as its listing would show it.
+pub fn stamp_of(path: [u8]) -> i64 needs { std.os.Libc } {
+    if look_at(path) is .Some(s) { s.mtime_sec * 1000000000 + s.mtime_nsec.to_i64() } else { 0 }
+}
+
+/// Files that were opened a short time ago, the last one first. The desktop keeps the list.
+pub fn recent_files() -> Vec<(std.bytes.Bytes, i64)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let out: Vec<(std.bytes.Bytes, i64)> = []
+    if !(std.os.target() is .Linux) { return newest_files() }
+    let text = std.sys.Fs.read_text("${data_home()}/recently-used.xbel") ?? return out
+    let found: Vec<(str, str)> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.starts_with("<bookmark ") { continue }
+        let href = attribute(l, "href=\"")
+        if href.starts_with("file:///") { found.push((attribute(l, "modified=\""), href[7..href.len()].clone())) }
+    }
+    // (dates as "2026-12-23T10:00:00Z": their order as text is their order in time)
+    found.sort_by({ a, b => b.0.cmp(a.0) })
+    for (_, href) in found {
+        if out.len() >= 16 { break }
+        let path = unescape_path(href.replace("&amp;", "&").replace("&apos;", "'"))
+        if look_at(path) is .Some(s) { if is_regular(s) { out.push((path, s.mtime_sec * 1000)) } }
+    }
+    out
+}
+
+/// For systems whose own list this program cannot read: the files that changed last in the user's folders.
+fn newest_files() -> Vec<(std.bytes.Bytes, i64)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let out: Vec<(std.bytes.Bytes, i64)> = []
+    for (_, folder) in user_folders() {
+        for e in std.sys.Fs.list(folder) ?? [] {
+            if e.name.starts_with(".") || e.name == "desktop.ini" { continue }
+            let path = child_path(folder, e.name)
+            if look_at(path) is .Some(s) { if is_regular(s) { out.push((path, s.mtime_sec * 1000)) } }
+        }
+    }
+    out.sort_by({ a, b => b.1.cmp(a.1) })
+    out.truncate(16)
+    out
+}
+
+fn attribute(line: str, name: str) -> str {
+    let at = try { line.find(name)? } catch { std.NotFound => return "" }
+    let from = at + name.len()
+    let end = from
+    while end < line.len() && line.byte(end) != '"' { end += 1 }
+    line[from..end].clone()
+}
+
+/// What the desktop looks like: 1 dark or 2 light, and the place in [[ACCENTS]] that is nearest to its accent.
+pub fn desktop_look() -> (u8, u64) needs { std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let dark = run_tool("defaults", ["read", "-g", "AppleInterfaceStyle"], 256, 2) is .Some(_)
+        return (if dark { 1 } else { 2 }, 3)
+    }
+    if std.os.target() is .Windows {
+        // "    AppsUseLightTheme    REG_DWORD    0x0"
+        let said = text_of(run_tool("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"], 4096, 2) ?? [])
+        return (if said.contains("0x0") { 1 } else { 2 }, 3)
+    }
+    let theme: u8 = 1
+    if run_tool("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"], 256, 2) is .Some(t) { if text_of(t).contains("default") || text_of(t).contains("light") { theme = 2 } }
+    let accent: u64 = 2
+    if run_tool("gsettings", ["get", "org.gnome.desktop.interface", "accent-color"], 256, 2) is .Some(t) {
+        let said = text_of(t)
+        for (name, k) in [("blue", 3u64), ("teal", 4), ("green", 5), ("yellow", 6), ("orange", 7), ("red", 1), ("pink", 8), ("purple", 2)] { if said.contains(name) { accent = k } }
+    }
+    (theme, accent)
+}
+
+fn look_path() -> str needs { std.sys.Env } { "${cache_folder()}/look" }
+
+/// What [[desktop_look]] said last time.
+pub fn last_look() -> Option<(u8, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(look_path()) ?? return .None
+    if text.len() != 3 { return .None }
+    .Some((if text.starts_with("2") { 2u8 } else { 1u8 }, std.num.min(whole_number(text[2..3]), ACCENTS.len() - 1)))
+}
+
+pub fn keep_look(look: (u8, u64)) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let _ = try std.os.mkdir_all(cache_folder())
+    let _ = try std.sys.Fs.write_atomic(look_path(), "${look.0} ${look.1}")
+}
+
+fn settings_path() -> str needs { std.sys.Env } { "${config_folder()}/opah/settings" }
+
+pub fn Settings.load() -> Settings needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let s = Settings { theme: 0, accent: 1, language: "", hidden: false, preview: true, relative: true, grid: false, thumbs: true, side: true, ask: true, tile: 172.0, pins: [], servers: [], folded: 0 }
+    let pinned = false
+    for line in (std.sys.Fs.read_text(settings_path()) ?? "").lines() {
+        let at = try { line.find("=")? } catch { std.NotFound => continue }
+        let value = line[at + 1..line.len()].clone()
+        let on = value == "1"
+        let n = whole_number(value)
+        match line[0..at] {
+            "theme" => s.theme = std.num.min(n, THEMES.len() - 1)
+            "accent" => s.accent = std.num.min(n, ACCENTS.len() - 1)
+            "language" => s.language = value
+            "hidden" => s.hidden = on
+            "preview" => s.preview = on
+            "relative" => s.relative = on
+            "grid" => s.grid = on
+            "thumbs" => s.thumbs = on
+            "side" => s.side = on
+            "ask" => s.ask = on
+            "tile" => s.tile = std.f32.clamp(n.to_f32(), TILE_LEAST, TILE_MOST)
+            "folded" => s.folded = n.to_u32()
+            "pinned" => pinned = true
+            "pin" => s.pins.push(value)
+            "server" => s.servers.push(value)
+            _ => {}
+        }
+    }
+    // (nobody has pinned or unpinned anything yet)
+    if !pinned { for (_, path) in user_folders() { s.pins.push(path.clone()) } }
+    s
+}
+
+pub fn Settings.save(s: Settings) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path = settings_path()
+    let _ = try std.os.mkdir_all(text_of(parent_of(path)))
+    let text = "theme=${s.theme}\naccent=${s.accent}\nlanguage=${s.language}\nhidden=${flag(s.hidden)}\npreview=${flag(s.preview)}\nrelative=${flag(s.relative)}\ngrid=${flag(s.grid)}\nthumbs=${flag(s.thumbs)}\nside=${flag(s.side)}\nask=${flag(s.ask)}\ntile=${whole(s.tile)}\nfolded=${s.folded}\npinned=1\n"
+    // (a name with a line break cannot be kept in a file of lines)
+    for p in s.pins { if !p.contains("\n") { text.push("pin=$p\n") } }
+    for p in s.servers { if !p.contains("\n") { text.push("server=$p\n") } }
+    let _ = try std.sys.Fs.write_atomic(path, text)
+}

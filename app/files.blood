@@ -1,0 +1,280 @@
+/// The files of a pane: rows with columns, or a grid of pictures.
+namespace opah
+
+fn draw_pane(a: App, l: Look, p: u64, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let pane: view Pane = a.panes[p]
+    let t: view Tab = pane.tabs[pane.at]
+    v.col("pane$p", ui.Box { w: .Fixed(a.pane_w()), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        // with two panes each says where it is
+        if a.panes.len() == 2 {
+            let on = p == a.active
+            let ground = v.style(ui.Style { bg: .Some(if on { l.pick_idle } else { ui.Color.clear() }) })
+            v.row("where", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: ground }) { mut v =>
+                line_icon(mut v, "sign", t.icon(), 14.0, if on { l.accent } else { l.dim })
+                let path = if t.showing == .Folder || t.showing == .Remote || t.showing == .Archive { text_of(t.path) } else { t.title() }
+                v.text("path", cut_to(mut v, path, 12.0, ui.FACE_MEDIUM, a.pane_w() - 60.0), words(mut v, 12.0, ui.FACE_MEDIUM, if on { l.text } else { l.dim }))
+            }
+            thin_line(mut v, l, "line")
+        }
+        if !t.grid { draw_head(a, l, p, t, mut v) }
+        draw_list(a, l, p, t, mut v)
+    }
+}
+
+/// How wide the date, type and size columns are, for a listing of this width. The first to go is the type, then the date.
+@derive(Copy)
+pub struct Columns { name: f32, date: f32, type: f32, size: f32 }
+
+pub fn columns_of(w: f32) -> Columns {
+    let date: f32 = if w > 440.0 { 140.0 } else { 0.0 }
+    let type: f32 = if w > 620.0 { 130.0 } else { 0.0 }
+    let size: f32 = if w > 300.0 { 104.0 } else { 0.0 }
+    Columns { name: w - date - type - size - 34.0 - 30.0, date, type, size }
+}
+
+fn draw_head(a: App, l: Look, p: u64, t: Tab, mut v: ui.View<Msg>) needs { Words } {
+    let c = columns_of(a.pane_w())
+    v.row("head", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, pad: insets(4.0, 0.0, 14.0, 0.0) }) { mut v =>
+        let heads: [(SortKey, str, f32); 4] = [(.Name, "Name", c.name + 34.0), (.Modified, if t.showing == .Trash { "Date deleted" } else { "Date modified" }, c.date), (.Type, "Type", c.type), (.Size, "Size", c.size)]
+        for (key, label, w) in heads {
+            if w <= 0.0 { continue }
+            let style = press_style(mut v, l, false, 5.0)
+            let on = t.spec.key == key
+            v.row(label, ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center, gap: 5.0, justify: if key == .Size { .End } else { .Start }, pad: insets(if key == .Name { 12.0 } else { 6.0 }, 0.0, 6.0, 0.0), style }) { mut v =>
+                v.text("word", tr(label), words(mut v, 12.0, ui.FACE_REGULAR, if on { l.text } else { l.dim }))
+                if on { line_icon(mut v, "way", if t.spec.descending { .ChevronDown } else { .ChevronUp }, 11.0, l.dim) }
+            }
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => .Send(.Sort { pane: p, key })
+                _ => .Pass
+            } }
+        }
+    }
+    thin_line(mut v, l, "head-line")
+}
+
+fn draw_list(a: App, l: Look, p: u64, t: Tab, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let h = a.list_h(t)
+    let columns = a.columns(t)
+    let row_h = a.line_h(t)
+    let lines = a.lines(t)
+    let first = std.num.min(whole(t.scroll / row_h), lines)
+    let end = std.num.min(whole((t.scroll + h) / row_h) + 1, lines)
+    let over = if a.drag is .Some(d) { if d.moving { a.drop_folder(d.x, d.y) } else { Option<std.bytes.Bytes>.None } } else { Option<std.bytes.Bytes>.None }
+    v.stack("list", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+        let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - t.scroll, sticky: .None, count: lines }
+        v.list("rows", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }, at) { mut v =>
+            for line in first..end {
+                if t.grid { draw_tiles(a, l, p, t, line, columns, over, mut v) } else { draw_row(a, l, p, t, line, over, mut v) }
+            }
+        }
+        if t.rows.is_empty() && !a.desk { draw_empty(l, t, mut v) }
+        let all = a.content_h(t)
+        if all > h {
+            v.row("side", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                v.col("bar", ui.Box { w: .Fixed(12.0), h: .Fill }) { mut v =>
+                    let thumb_h = std.num.max(28.0f32, h * h / all)
+                    v.spacer("above", .Fill, .Fixed((h - thumb_h) * t.scroll / (all - h)))
+                    v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(thumb_h), style: v.style(ui.Style { radius: 3.0, bg: .Some(l.faint), opacity: if a.on_bar { 0.9 } else { 0.55 } }) })
+                }
+                v.on_input { move e => match e.kind {
+                    .Down { button: .Left, .. } => .Send(.Bar { pane: p, ratio: e.y / h })
+                    .Move => if a.on_bar { .Send(.Bar { pane: p, ratio: e.y / h }) } else { .Pass }
+                    .Up { .. } | .Cancel => .Send(.BarUp)
+                    _ => .Pass
+                } }
+            }
+        }
+    }
+    let dragging = a.drag is .Some(_)
+    v.on_input { move e =>
+        let (rx, ry) = (e.rect.x, e.rect.y)
+        match e.kind {
+            .Down { button: .Middle, .. } => .Pass
+            .Down { button, clicks } => .Send(.Down { pane: p, x: e.x, y: e.y, at_x: e.x + rx, at_y: e.y + ry, clicks, right: button == .Right, adds: e.mods.cmd, spans: e.mods.shift })
+            .Move => if dragging { .Send(.Drags { x: e.x + rx, y: e.y + ry }) } else { .Pass }
+            .Up { .. } => if dragging { .Send(.Release { x: e.x + rx, y: e.y + ry, copies: e.mods.cmd }) } else { .Take }
+            .Wheel { dy, .. } => .Send(.Wheel { pane: p, dy, zooms: e.mods.cmd })
+            .Key { key, .. } => if key_of(key, e.mods) is .Some(m) { .Send(m) } else { .Pass }
+            .Text { text } => if text == " " { .Take } else { .Send(.Letter { text: text.clone() }) }
+            _ => .Pass
+        }
+    }
+}
+
+/// What stands where files would.
+fn draw_empty(l: Look, t: Tab, mut v: ui.View<Msg>) needs { Words } {
+    let (icon, why) = if t.waits { (Line.LoaderCircle, tr("Loading…")) } else if t.fault != "" { (Line.CircleAlert, t.fault.clone()) } else if t.filter != "" { (Line.ListFilter, tr("No matching items")) } else {
+        match t.showing {
+            .Trash => (Line.Trash, tr("The trash is empty"))
+            .Found => (Line.Search, tr("No matching items"))
+            .Tagged => (Line.Tag, tr("No item has this tag yet"))
+            _ => (Line.FolderOpen, tr("This folder is empty"))
+        }
+    }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 90.0) }) { mut v =>
+        line_icon(mut v, "sign", icon, 44.0, l.faint)
+        v.text("why", why, words(mut v, 13.0, ui.FACE_REGULAR, if t.fault != "" { l.bad } else { l.dim }))
+    }
+}
+
+/// What a key does while the listing has the keys.
+fn key_of(key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
+    if mods.opt { return .None }
+    let spans = mods.shift
+    if mods.cmd {
+        let .Char { ch } = key else { return .None }
+        let act: Act = match ch {
+            'c' => if spans { .CopyPath } else { .Copy }
+            'x' => .Cut
+            'v' => .Paste
+            'z' => .Undo
+            'a' => .PickAll
+            'd' => .Duplicate
+            'i' => .PickOthers
+            _ => return .None
+        }
+        return .Some(.Do { act })
+    }
+    let act: Act = match key {
+        .Up => return .Some(.Step { by: -2, spans })
+        .Down => return .Some(.Step { by: 2, spans })
+        .Left => return .Some(.Step { by: -1, spans })
+        .Right => return .Some(.Step { by: 1, spans })
+        .Enter => .Open
+        .Backspace => .Up
+        .Delete => if spans { .Delete } else { .Trash }
+        .F { n: 2 } => .Rename
+        .F { n: 6 } => if spans { .MoveAcross } else { .CopyAcross }
+        .Space => .Play
+        .Home => .First
+        .End => .Last
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        _ => return .None
+    }
+    .Some(.Do { act })
+}
+
+fn row_ground(a: App, l: Look, p: u64, t: Tab, row: u64) -> ui.Color {
+    let i = t.rows[row].to_u64()
+    if t.picked[i] { if p == a.active { l.pick } else { l.pick_idle } } else { ui.Color.clear() }
+}
+
+/// Whether dragged items would go into this row.
+fn is_over(t: Tab, i: u64, over: Option<std.bytes.Bytes>) -> bool { if over is .Some(to) { t.list.entries[i].is_dir() && to.len() > 0 && same_path(t.path_of(i), to) } else { false } }
+
+/// Hidden items are pale, and so are those that wait to be moved.
+fn name_ink(a: App, l: Look, t: Tab, i: u64) -> ui.Color {
+    if t.list.entries[i].is_hidden() { return l.dim }
+    if a.clip.cut && a.clip.paths.len() < 200 { let own = t.path_of(i); for p in a.clip.paths { if same_path(p, own) { return l.faint } } }
+    l.text
+}
+
+/// A date for a column, as the user wants dates.
+pub fn when_text(a: App, ms: i64) -> str needs { DrawNeeds } {
+    if ms == 0 { return "" }
+    let ago = (a.now_ms - ms) / 1000
+    if !a.settings.relative || ago < 0 || ago >= 7 * 86400 { return date_text(ms, .Local, a.now_ms) }
+    if ago < 45 { return tr("Just now") }
+    if ago < 3570 { return tr_with("{} min ago", "${std.num.max(1i64, (ago + 30) / 60)}") }
+    if ago < 86400 { return tr_with("{} h ago", "${std.num.max(1i64, ago / 3600)}") }
+    tr_with("{} d ago", "${ago / 86400}")
+}
+
+/// The kind of an item in words: "File folder", "PDF File".
+pub fn type_text(e: Entry, ext: [u8]) -> str needs { Words } {
+    if e.is_dir() { return tr("File folder") }
+    if e.is_link() { return tr("Link") }
+    if ext.len == 0 || ext.len > 12 { return tr("File") }
+    tr_with("{} File", std.text.upper(text_of(ext)))
+}
+
+/// The coloured dots of an item's tags.
+fn draw_dots(a: App, t: Tab, i: u64, mut v: ui.View<Msg>) {
+    if a.tags.of.is_empty() || t.showing == .Trash || t.showing == .Remote || t.showing == .Archive { return }
+    let bits = a.tags.bits(t.path_of(i))
+    if bits == 0 { return }
+    v.row("dots", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+        for k in 0..TAG_COLOURS.len() { if bits >> k.to_u32() & 1 != 0 { v.rect(TAG_NAMES[k], ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.from_rgb(TAG_COLOURS[k], 1.0)) }) }) } }
+    }
+}
+
+fn mark_text(m: Against) -> str { match m { .Same => "", .OnlyHere => "only here", .Newer => "newer", .Older => "older", .Differs => "different" } }
+
+fn mark_ink(l: Look, m: Against) -> ui.Color {
+    match m {
+        .Same | .Older => l.faint
+        .OnlyHere => ui.Color.from_rgb(if l.dark { 0x7BD88F } else { 0x1B7F3B }, 1.0)
+        .Newer => l.accent
+        .Differs => ui.Color.from_rgb(if l.dark { 0xFFC46B } else { 0x9A6700 }, 1.0)
+    }
+}
+
+fn draw_row(a: App, l: Look, p: u64, t: Tab, row: u64, over: Option<std.bytes.Bytes>, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let i = t.rows[row].to_u64()
+    let e: view Entry = t.list.entries[i]
+    let c = columns_of(a.pane_w())
+    let bg = row_ground(a, l, p, t, row)
+    let on = t.picked[i]
+    let goal = is_over(t, i, over)
+    let ground = v.style(ui.Style { radius: 6.0, bg: .Some(bg), hover_bg: .Some(if on { bg } else { l.hover }), border_w: if goal { 1.0 } else { 0.0 }, border: .Some(l.accent) })
+    let small = words(mut v, 12.5, ui.FACE_REGULAR, l.dim)
+    v.row_ix(row, ui.Box { h: .Fixed(ROW_H), pad: insets(6.0, 1.0, 14.0, 1.0) }) { mut v =>
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: insets(10.0, 0.0, 6.0, 0.0), style: ground }) { mut v =>
+            if a.icons.len() > 0 { v.image("icon", ui.Size { w: 18.0, h: 18.0 }, a.icons[icon_of(e, t.list.ext(i)).place()]) }
+            v.spacer("gap", .Fixed(10.0), .Fill)
+            v.row("name", ui.Box { w: .Fixed(c.name), h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                let mark = if i < t.marks.len() { t.marks[i] } else { Against.Same }
+                let name = cut_to(mut v, t.shown_name(i), 13.0, ui.FACE_REGULAR, c.name - (if mark != .Same { 96.0 } else { 40.0 }))
+                v.text("text", name, words(mut v, 13.0, ui.FACE_REGULAR, name_ink(a, l, t, i)))
+                draw_dots(a, t, i, mut v)
+                if mark != .Same { v.text("mark", tr(mark_text(mark)), words(mut v, 11.0, ui.FACE_MEDIUM, mark_ink(l, mark))) }
+            }
+            if c.date > 0.0 { v.text_box("date", cut_words(mut v, when_text(a, e.modified_ms), 12.5, ui.FACE_REGULAR, c.date), .Fixed(c.date), .Hug, small) }
+            if c.type > 0.0 { v.text_box("type", cut_to(mut v, type_text(e, t.list.ext(i)), 12.5, ui.FACE_REGULAR, c.type - 12.0), .Fixed(c.type), .Hug, small) }
+            if c.size > 0.0 {
+                let known = if e.is_dir() && t.showing == .Folder { a.folder_sizes.get_cloned(text_of(t.path_of(i))) } else { Option<u64>.None }
+                let faint = e.is_dir() && !(known is .Some(_))
+                let text = if !e.is_dir() { size_said(e.size) } else if t.showing != .Folder { "" } else if known is .Some(n) { if n == SIZE_WAITS { "…" } else { size_said(n) } } else { tr("Calculate size") }
+                v.text_box("size", if faint { cut_words(mut v, text, 11.5, ui.FACE_REGULAR, c.size) } else { text }, .Fixed(c.size), .Hug, v.style(ui.Style { font: ui.Font.aligned(if faint { 11.5 } else { 12.5 }, ui.FACE_REGULAR, .Right), color: .Some(if faint { l.faint } else { l.dim }) }))
+            }
+        }
+    }
+}
+
+fn draw_tiles(a: App, l: Look, p: u64, t: Tab, line: u64, columns: u64, over: Option<std.bytes.Bytes>, mut v: ui.View<Msg>) needs { Words } {
+    let (w, h) = (a.tile_w(t), a.tile_h())
+    let (room_w, room_h) = (w - 28.0, h - 52.0)
+    v.row_ix(line, ui.Box { h: .Fixed(h), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        for column in 0..columns {
+            let row = a.row_in(t, line, column)
+            if row >= t.rows.len() { break }
+            let i = t.rows[row].to_u64()
+            let e: view Entry = t.list.entries[i]
+            let on = t.picked[i]
+            let bg = row_ground(a, l, p, t, row)
+            let ground = v.style(ui.Style { radius: 8.0, bg: .Some(bg), hover_bg: .Some(if on { bg } else { l.hover }), border_w: if on || is_over(t, i, over) { 1.0 } else { 0.0 }, border: .Some(if on && p == a.active || !on { l.pick_edge } else { l.border }) })
+            v.col_ix(row, ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.all(3.0) }) { mut v =>
+                v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 8.0), style: ground }) { mut v =>
+                    v.col("place", ui.Box { w: .Fill, h: .Fixed(room_h), align: .Center, justify: .Center }) { mut v =>
+                        let ready = if a.settings.thumbs && !e.is_dir() && t.showing != .Trash && t.showing != .Archive && t.showing != .Remote { a.thumbs.get_cloned(thumb_key(t.path_of(i), e)) } else { Option<Thumb>.None }
+                        if ready is .Some(.Ready { id, w: pw, h: ph }) {
+                            let scale = std.num.min(std.num.min(room_w / pw, room_h / ph), if pw < 64.0 && ph < 64.0 { 1.0 } else { 3.0 })
+                            v.image_styled("picture", ui.Size { w: pw * scale, h: ph * scale }, id, v.style(ui.Style { radius: 4.0, fade_enter: true }))
+                        } else if a.icons.len() > 0 {
+                            let side = std.f32.clamp(room_h * 0.72, 32.0, 88.0)
+                            v.image("icon", ui.Size { w: side, h: side }, a.icons[icon_of(e, t.list.ext(i)).place()])
+                        }
+                    }
+                    let mark = if i < t.marks.len() { t.marks[i] } else { Against.Same }
+                    v.row("name", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 5.0 }) { mut v =>
+                        let name = cut_to(mut v, t.shown_name(i), 12.0, if a.desk { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, w - (if a.desk { 20.0 } else { 40.0 }))
+                        if a.desk { shaded_text(mut v, name, name_ink(a, l, t, i)) } else { v.text("text", name, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if mark != .Same { mark_ink(l, mark) } else { name_ink(a, l, t, i) }) })) }
+                        draw_dots(a, t, i, mut v)
+                    }
+                }
+            }
+        }
+    }
+}

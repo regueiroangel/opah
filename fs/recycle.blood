@@ -1,0 +1,122 @@
+/// The recycle bin of Windows, in its own form, so that Explorer shows what this program puts there and the other way round. Each disk has a
+/// folder "$Recycle.Bin" with one folder for each user in it. An item there is called "$R" and some letters, with its extension, and beside it
+/// stands a record called "$I" and the same letters: where it came from, when, and its size.
+namespace opah
+
+/// The user's folder in the bin of the disk that a path is on; made if it is not there.
+fn bin_folder(path: [u8], user: str) -> std.bytes.Bytes needs { std.os.Libc } {
+    let bin = "${text_of(path[0..std.num.min(top_len(path), 3)])}$$Recycle.Bin/$user"
+    let _ = try std.os.mkdir_all(bin)
+    bytes_of(bin)
+}
+
+/// The name Windows has for the user: "S-1-5-21-...".
+fn user_sid() -> str needs { FilesSys } {
+    if std.os.target() is .Windows {
+        let token = [0u64]
+        // (all ones: this program; 8: to read)
+        if FilesSys.win_open_token(~0u64, 8, mut token) == 0 { return "" }
+        defer { let _ = FilesSys.win_close(token[0]) }
+        let facts = std.bytes.Bytes.zeroed(256)
+        let size = [0u32]
+        // a pointer and flags, and then the name it points to
+        if FilesSys.win_token_facts(token[0], 1, mut facts.slice_mut(0, 256), 256, mut size) == 0 { return "" }
+        sid_text(facts.view_range(16, 256))
+    } else { "" }
+}
+
+/// The written form of a user's name: "S-1-", the authority, and the parts.
+pub fn sid_text(sid: [u8]) -> str {
+    if sid.len() < 8 || sid[0] != 1 || sid.len() < 8 + sid[1].to_u64() * 4 { return "" }
+    let authority: u64 = 0
+    for i in 2..8u64 { authority = authority << 8 | sid[i].to_u64() }
+    let out = "S-1-$authority"
+    for k in 0..sid[1].to_u64() { out = "$out-${std.bytes.load_u32_le(sid, 8 + k * 4)}" }
+    out
+}
+
+/// The content of a record.
+pub fn bin_record(original: [u8], size: u64, deleted: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let name = wide_text(native_path(text_of(original)))
+    for n in [2u64, size, deleted] { for k in 0..8u32 { b.push_byte((n >> (k * 8) & 255).to_u8()) } }
+    for k in 0..4u32 { b.push_byte((name.len() >> (k * 8) & 255).to_u8()) }
+    for u in name {
+        b.push_byte((u & 255).to_u8())
+        b.push_byte((u >> 8).to_u8())
+    }
+    b
+}
+
+/// Where an item came from, its size, and when it was deleted in tenths of microseconds since 1601. Also the form of Windows 8 and older.
+pub fn read_bin_record(b: [u8]) -> Option<(std.bytes.Bytes, u64, u64)> {
+    if b.len() < 24 || b[0] != 1 && b[0] != 2 { return .None }
+
+    let n: [u64; 2] = [0u64; 2]
+    for j in 0..2u64 { for k in 0..8u64 { n[j] = n[j] | b[8 + j * 8 + k].to_u64() << (k * 8).to_u32() } }
+
+    let units: Vec<u16> = []
+    let i: u64 = if b[0] == 2 { 28 } else { 24 }
+    while i + 1 < b.len() {
+        units.push(b[i].to_u16() | b[i + 1].to_u16() << 8)
+        i += 2
+    }
+    let name = plain_path(narrow(units.view_of()))
+    if name == "" { .None } else { .Some((bytes_of(name), n[0], n[1])) }
+}
+
+fn record_of(item: [u8]) -> std.bytes.Bytes {
+    let b = child_path(parent_of(item), "$$I")
+    b.push_bytes(leaf_of(item)[2..leaf_of(item).len()])
+    b
+}
+
+fn bin_put(path: std.bytes.Bytes, user: str, n: u64) -> Put needs { std.os.Libc, std.sys.Clock, FilesSys } {
+    let none = std.bytes.Bytes.new()
+    let Some(s) = look_at(path) else { return Put { code: std.os.ENOENT, to: none } }
+    if user == "" || top_len(path) != 3 || path.len() <= 3 { return Put { code: std.os.EINVAL, to: none } }
+    let folder = bin_folder(path, user)
+    if lies_in(path, folder) { return Put { code: std.os.EINVAL, to: none } }
+    let ext = leaf_of(path)
+    let dot = ext_at(ext)
+    let seed = std.time.wall_ns().to_u64() / 1000 + n * 7919
+    loop {
+        // six letters and digits, as Windows does
+        let name = "$$R"
+        let x = seed
+        for _ in 0..6u64 {
+            name.push_byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".byte(x % 36))
+            x = x / 36
+        }
+        seed += 104729
+        let to = child_path(folder, name)
+        if dot < ext.len() && !is_folder(s) { to.push_bytes(ext[dot - 1..ext.len()]) }
+        let record = record_of(to)
+        let code = write_fresh(record, bin_record(path, if is_folder(s) { 0 } else { s.size }, win_time(std.time.wall_ns() / 1000000000, 0)))
+        if code == std.os.EEXIST { continue }
+        if code != 0 { return Put { code, to: none } }
+        code = try { rename_new(path, to)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return Put { code, to } }
+        let _ = try std.os.unlink_bytes(record)
+        if code != std.os.EEXIST { return Put { code, to: none } }
+    }
+}
+
+/// What lies in the bins of all disks.
+fn bin_list(user: str) -> Vec<TrashedItem> needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks, FilesSys, std.sys.Clock } {
+    let out: Vec<TrashedItem> = []
+    if user == "" { return out }
+    for (_, disk) in win_volumes() {
+        let folder = bytes_of("$disk$$Recycle.Bin/$user")
+        let l = try { read_folder(folder)? } catch { std.os.Errno { .. } => continue }
+        for i in 0..l.len() {
+            if !starts_with(l.raw(i), "$$R") { continue }
+            let item = child_path(folder, l.raw(i))
+            let data = try { std.sys.Fs.read(text_of(record_of(item)))? } catch { _ => continue }
+            let Some((original, size, at)) = read_bin_record(data) else { continue }
+            let ms = (at / 10000).to_i64() - 11644473600000
+            out.push(TrashedItem { name: item, original, deleted: local_text(ms, "%Y-%m-%dT%H:%M:%S"), is_dir: l.entries[i].is_dir(), size })
+        }
+    }
+    out
+}

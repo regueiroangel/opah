@@ -1,0 +1,458 @@
+/// Files on another machine over SSH. The SFTP protocol is spoken here; ssh of the system carries it, so the user's keys, agent, jump hosts
+/// and known hosts count. ssh keeps the connection open for a while, and the next call is on it at once.
+namespace opah
+
+pub enum NetFault {
+    /// What ssh or the other side said.
+    Said { text: str }
+    /// It needs a password or another one.
+    Denied
+    Missing
+    Taken
+    Stopped
+}
+
+pub fn NetFault.text(f: NetFault) -> str {
+    match f {
+        .Said { text } => text.clone()
+        .Denied => "The other machine wants a password or a key"
+        .Missing => "It is not there"
+        .Taken => "The name is taken"
+        .Stopped => "Stopped"
+    }
+}
+
+const SFTP_PART: u64 = 32768
+/// Parts that are asked for before the first one has come: on a slow line the way there and back costs the time.
+const SFTP_AHEAD: u64 = 64
+
+/// One conversation. `took` are the bytes of `came` that were read already.
+pub linear struct Sftp { child: std.sys.IoChild, came: std.bytes.Bytes, took: u64, next: u32 }
+
+bundle NetNeeds = { std.sys.Process, Given, std.os.Libc, std.sys.Fs, FilesSys }
+
+/// ssh asks this program for the password ([[main]] answers), because it has no terminal.
+pub fn Sftp.open(to: Address, secret: str) -> Sftp needs { NetNeeds } fails { NetFault } {
+    let c = std.sys.command("ssh")
+    let run = Given.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let args: Vec<str> = ["-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=15", "-o", "ControlMaster=auto", "-o", "ControlPersist=120", "-o", "ControlPath=$run/opah-ssh-%C"]
+    if secret == "" { add_all(mut args, ["-o", "BatchMode=yes"]) } else { add_all(mut args, ["-o", "NumberOfPasswordPrompts=1"]) }
+    if to.port > 0 { add_all(mut args, ["-p", "${to.port}"]) }
+    if to.user != "" { add_all(mut args, ["-l", "${to.user}"]) }
+    add_all(mut args, ["-s", "--", "${to.host}", "sftp"])
+    for a in args { std.sys.arg(mut c, a) }
+    if secret != "" {
+        let env: Vec<str> = []
+        for name in ["HOME", "PATH", "USER", "LOGNAME", "LANG", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR"] { if Given.var(name) is .Some(v) { env.push("$name=$v") } }
+        let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => fail NetFault.Denied }
+        env.push("SSH_ASKPASS=$me")
+        env.push("SSH_ASKPASS_REQUIRE=force")
+        env.push("OPAH_SECRET=$secret")
+        c.env = .Some(env)
+    }
+    let child = try { std.sys.spawn_io(c, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => fail NetFault.Said { text: "ssh is not installed" } }
+    let s = Sftp { child: move child, came: std.bytes.Bytes.new(), took: 0, next: 1 }
+    let hello = std.bytes.Bytes.new()
+    push_big(mut hello, 5)
+    hello.push_byte(1)
+    push_big(mut hello, 3)
+    let kind = try {
+        s.write(hello)?
+        s.packet()?.kind
+    } catch { _f => 0 }
+    if kind == 2 { return s }
+    let why = s.complaint()
+    (move s).hang_up()
+    if why.contains("Permission denied") || why.contains("Too many authentication") { fail NetFault.Denied }
+    if why != "" { fail NetFault.Said { text: why } }
+    fail NetFault.Said { text: "The other side speaks no SFTP" }
+}
+
+pub fn Sftp.hang_up(move s: Sftp) needs { std.sys.Process } {
+    let Sftp { child, came: _, took: _, next: _ } = move s
+    (move child).abort()
+}
+
+/// The last thing ssh complained about.
+fn Sftp.complaint(mut s: Sftp) -> str {
+    let said = std.bytes.Bytes.new()
+    loop {
+        let n = try { s.child.read_stderr_within(mut said, 1500000000)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 || said.len() > 65536 { break }
+    }
+    let last = ""
+    for line in text_of(said).lines() {
+        let l = line.trim()
+        if l != "" && !l.starts_with("Warning: Permanently added") { last = l.clone() }
+    }
+    last
+}
+
+fn Sftp.write(mut s: Sftp, data: [u8]) fails { NetFault } {
+    try { s.child.write_all(data)? } catch { std.sys.IoError { .. } => fail NetFault.Said { text: "The connection was lost" } }
+}
+
+struct Packet { kind: u8, body: std.bytes.Bytes }
+
+fn Sftp.need(mut s: Sftp, n: u64) fails { NetFault } {
+    while s.came.len() - s.took < n {
+        if s.took > 1048576 {
+            s.came = std.bytes.Bytes.from_vec(s.came.view_of()[s.took..s.came.len()].to_vec())
+            s.took = 0
+        }
+        let got = try { s.child.read_stdout_within(mut s.came, 60000000000)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { fail NetFault.Said { text: "The connection was lost" } }
+    }
+}
+
+fn Sftp.packet(mut s: Sftp) -> Packet fails { NetFault } {
+    s.need(5)?
+    let n = exif_u32(s.came, s.took, true)
+    if n == 0 || n > 1048576 { fail NetFault.Said { text: "The other side speaks no SFTP" } }
+    let kind = s.came.view_of()[s.took + 4]
+    s.need(4 + n)?
+    let body = bytes_of(s.came.view_of()[s.took + 5..s.took + 4 + n])
+    s.took += 4 + n
+    Packet { kind, body }
+}
+
+const SFTP_OPEN: u8 = 3
+const SFTP_CLOSE: u8 = 4
+const SFTP_READ: u8 = 5
+const SFTP_WRITE: u8 = 6
+const SFTP_LSTAT: u8 = 7
+const SFTP_SET_HANDLE: u8 = 10
+const SFTP_OPEN_FOLDER: u8 = 11
+const SFTP_READ_FOLDER: u8 = 12
+const SFTP_REMOVE: u8 = 13
+const SFTP_MAKE_FOLDER: u8 = 14
+const SFTP_REMOVE_FOLDER: u8 = 15
+const SFTP_REAL_PATH: u8 = 16
+const SFTP_RENAME: u8 = 18
+const SFTP_STATUS: u8 = 101
+const SFTP_HANDLE: u8 = 102
+const SFTP_DATA: u8 = 103
+const SFTP_NAMES: u8 = 104
+const SFTP_FACTS: u8 = 105
+
+/// A question in the making: its kind and number, then what it is about.
+fn Sftp.ask(mut s: Sftp, kind: u8, what: [[u8]], more: [u8]) -> u32 fails { NetFault } {
+    let id = s.next
+    s.next += 1
+    let body = std.bytes.Bytes.new()
+    body.push_byte(kind)
+    push_big(mut body, id)
+    for w in what {
+        push_big(mut body, w.len.to_u32())
+        body.push_bytes(w)
+    }
+    body.push_bytes(more)
+    let head = std.bytes.Bytes.new()
+    push_big(mut head, body.len().to_u32())
+    head.push_bytes(body)
+    s.write(head)?
+    id
+}
+
+/// What a refusal means.
+fn refused(p: Packet) -> NetFault {
+    let code = exif_u32(p.body, 4, true)
+    match code {
+        2 => .Missing
+        3 => .Said { text: "Permission denied" }
+        11 => .Taken
+        _ => {
+            let n = exif_u32(p.body, 8, true)
+            let t = if 12 + n <= p.body.len() { text_of(p.body.view_of()[12..12 + n]) } else { "" }
+            .Said { text: if t == "" { "The other side refused" } else { t } }
+        }
+    }
+}
+
+/// Asks something that is only done or not.
+fn Sftp.order(mut s: Sftp, kind: u8, what: [[u8]], more: [u8]) fails { NetFault } {
+    let _ = s.ask(kind, what, more)?
+    let p = s.packet()?
+    if p.kind != SFTP_STATUS { fail NetFault.Said { text: "The other side answered something else" } }
+    if exif_u32(p.body, 4, true) != 0 { fail refused(p) }
+}
+
+fn Sftp.handle(mut s: Sftp, kind: u8, path: [u8], more: [u8]) -> std.bytes.Bytes fails { NetFault } {
+    let _ = s.ask(kind, [path], more)?
+    let p = s.packet()?
+    if p.kind != SFTP_HANDLE { fail refused(p) }
+    let n = exif_u32(p.body, 4, true)
+    if 8 + n > p.body.len() { fail NetFault.Said { text: "The other side answered something else" } }
+    bytes_of(p.body.view_of()[8..8 + n])
+}
+
+/// The path the other side starts in, or an absolute path without its detours.
+pub fn Sftp.real_path(mut s: Sftp, path: [u8]) -> std.bytes.Bytes fails { NetFault } {
+    let _ = s.ask(SFTP_REAL_PATH, [path], [])?
+    let p = s.packet()?
+    if p.kind != SFTP_NAMES { fail refused(p) }
+    let n = exif_u32(p.body, 8, true)
+    if 12 + n > p.body.len() { fail NetFault.Missing }
+    bytes_of(p.body.view_of()[12..12 + n])
+}
+
+/// What SFTP tells about a file. `mode` has the kind of file in its upper bits.
+@derive(Copy)
+pub struct NetFacts { size: u64, mode: u32, time: i64 }
+
+/// Reads the facts at `at` and moves on behind them.
+fn net_facts(b: [u8], mut at: u64) -> NetFacts {
+    let f = NetFacts { size: 0, mode: 0, time: 0 }
+    let has = exif_u32(b, at, true)
+    at += 4
+    if has & 1 != 0 { f.size = (exif_u32(b, at, true) << 32) | exif_u32(b, at + 4, true); at += 8 }
+    if has & 2 != 0 { at += 8 }
+    if has & 4 != 0 { f.mode = exif_u32(b, at, true).to_u32(); at += 4 }
+    if has & 8 != 0 { f.time = exif_u32(b, at + 4, true).to_i64(); at += 8 }
+    if has & 0x80000000 != 0 {
+        let n = exif_u32(b, at, true)
+        at += 4
+        for _i in 0..std.num.min(n, 64) { for _k in 0..2 { at += 4 + exif_u32(b, at, true) } }
+    }
+    f
+}
+
+pub fn Sftp.facts(mut s: Sftp, path: [u8]) -> NetFacts fails { NetFault } {
+    let _ = s.ask(SFTP_LSTAT, [path], [])?
+    let p = s.packet()?
+    if p.kind != SFTP_FACTS { fail refused(p) }
+    let at: u64 = 4
+    net_facts(p.body, mut at)
+}
+
+pub fn Sftp.list(mut s: Sftp, path: [u8]) -> Listing fails { NetFault } {
+    let h = s.handle(SFTP_OPEN_FOLDER, path, [])?
+    let out = Listing.new()
+    loop {
+        let _ = s.ask(SFTP_READ_FOLDER, [h], [])?
+        let p = s.packet()?
+        if p.kind != SFTP_NAMES {
+            if exif_u32(p.body, 4, true) == 1 { break }
+            fail refused(p)
+        }
+        let b: [u8] = p.body.view_of()
+        let count = exif_u32(b, 4, true)
+        let at: u64 = 8
+        for _i in 0..count {
+            let n = exif_u32(b, at, true)
+            if at + 4 + n > b.len { break }
+            let name = b[at + 4..at + 4 + n]
+            at += 4 + n
+            at += 4 + exif_u32(b, at, true)
+            let f = net_facts(b, mut at)
+            if starts_with(name, ".") && name.len == 1 || starts_with(name, "..") && name.len == 2 || has_byte(name, '/') || n == 0 { continue }
+            let e = Entry.named()
+            let kind = f.mode & S_IFMT
+            e.flags = if kind == 0x4000 { IS_DIR } else if kind == 0xA000 { IS_LINK } else { 0 }
+            if name[0] == '.' { e.flags |= IS_HIDDEN }
+            e.size = if kind == 0x4000 { 0 } else { f.size }
+            e.mode = f.mode & 0o7777
+            e.modified_ms = f.time * 1000
+            out.push(name, move e)
+        }
+    }
+    s.order(SFTP_CLOSE, [h], [])?
+    out
+}
+
+fn big_u64(v: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    push_big(mut b, (v >> 32).to_u32())
+    push_big(mut b, v.to_u32())
+    b
+}
+
+/// Fetches one file into `to`, which is replaced.
+fn Sftp.fetch(mut s: Sftp, path: [u8], to: [u8], f: NetFacts, progress: Progress) needs { std.os.Libc, FilesSys } fails { NetFault } {
+    let open = std.bytes.Bytes.new()
+    push_big(mut open, 1)
+    push_big(mut open, 0)
+    let h = s.handle(SFTP_OPEN, path, open)?
+    try {
+        let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer let_go(move cwd)
+        let fd = cwd.open_at_bytes(to, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, 0o600)?
+        defer close_file(move fd)
+        // the parts on their way: number, place, length
+        let asked: Vec<(u32, u64, u64)> = []
+        let next: u64 = 0
+        let ended = false
+        loop {
+            while !ended && asked.len() < SFTP_AHEAD {
+                let more = big_u64(next)
+                push_big(mut more, SFTP_PART.to_u32())
+                let id = s.ask(SFTP_READ, [h], more)?
+                asked.push((id, next, SFTP_PART))
+                next += SFTP_PART
+                // (one question past the promised end is enough: files grow, and those of /proc promise 0)
+                if next > f.size { break }
+            }
+            if asked.is_empty() { break }
+            if progress.cancelled() { fail NetFault.Stopped }
+            let p = s.packet()?
+            let id = exif_u32(p.body, 0, true).to_u32()
+            let at: u64 = 0
+            while at < asked.len() && asked[at].0 != id { at += 1 }
+            if at == asked.len() { continue }
+            let (_, from, want) = asked[at]
+            let _ = try asked.swap_remove(at)
+            if p.kind == SFTP_STATUS {
+                if exif_u32(p.body, 4, true) != 1 { fail refused(p) }
+                ended = true
+                continue
+            }
+            let n = exif_u32(p.body, 4, true)
+            if p.kind != SFTP_DATA || 8 + n > p.body.len() || n > want { fail NetFault.Said { text: "The other side answered something else" } }
+            write_whole(fd, p.body.view_of()[8..8 + n], from)?
+            progress.add(0, n)
+            // (less than asked for: the rest again)
+            if n < want && n > 0 {
+                let more = big_u64(from + n)
+                push_big(mut more, (want - n).to_u32())
+                let id = s.ask(SFTP_READ, [h], more)?
+                asked.push((id, from + n, want - n))
+            }
+        }
+    } catch {
+        std.os.Errno { code } => fail NetFault.Said { text: std.os.Errno.message(std.os.Errno { code }) }
+        NetFault.Stopped => fail NetFault.Stopped
+        NetFault.Missing => fail NetFault.Missing
+        NetFault.Denied => fail NetFault.Denied
+        NetFault.Taken => fail NetFault.Taken
+        NetFault.Said { text } => fail NetFault.Said { text }
+    }
+    s.order(SFTP_CLOSE, [h], [])?
+    let _ = try set_mode(to, (f.mode & 0o777) | 0o600)
+    let _ = try set_item_times(to, [f.time, 0, f.time, 0], false)
+}
+
+fn write_whole(fd: view std.os.Fd, data: [u8], at: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let done: u64 = 0
+    while done < data.len { done += fd.pwrite(data[done..data.len], at + done)? }
+}
+
+/// Sends one file. The place is new, or the call fails with Taken unless `over`.
+fn Sftp.send_file(mut s: Sftp, from: [u8], to: [u8], over: bool, progress: Progress) needs { std.os.Libc } fails { NetFault } {
+    let st = look_at(from) ?? fail NetFault.Missing
+    let map = try { std.os.mmap_ro(text_of(from))? } catch { std.os.Errno { code } => fail NetFault.Said { text: std.os.Errno.message(std.os.Errno { code }) } }
+    defer shut(move map)
+    let data = map.view_of()
+    let open = std.bytes.Bytes.new()
+    // (write and create; and either empty what is there, or refuse it)
+    push_big(mut open, 2 | 8 | (if over { 16 } else { 32 }))
+    push_big(mut open, 4)
+    push_big(mut open, st.mode.to_u32() & 0o777)
+    let h = try { s.handle(SFTP_OPEN, to, open)? } catch {
+        // (the old protocol has no word for "it is there": only a general refusal)
+        NetFault.Said { text } => {
+            if !over && (try s.facts(to)) is .Ok(_) { fail NetFault.Taken }
+            fail NetFault.Said { text }
+        }
+        f => fail f
+    }
+    let at: u64 = 0
+    let waiting: u64 = 0
+    while at < data.len || waiting > 0 {
+        if at < data.len && waiting < SFTP_AHEAD {
+            let n = std.num.min(SFTP_PART, data.len - at)
+            let more = big_u64(at)
+            push_big(mut more, n.to_u32())
+            more.push_bytes(data[at..at + n])
+            let _ = s.ask(SFTP_WRITE, [h], more)?
+            at += n
+            waiting += 1
+            progress.add(0, n)
+            continue
+        }
+        if progress.cancelled() { fail NetFault.Stopped }
+        let p = s.packet()?
+        waiting -= 1
+        if p.kind != SFTP_STATUS || exif_u32(p.body, 4, true) != 0 { fail refused(p) }
+    }
+    let times = std.bytes.Bytes.new()
+    push_big(mut times, 8)
+    push_big(mut times, st.mtime_sec.to_u32())
+    push_big(mut times, st.mtime_sec.to_u32())
+    try { s.order(SFTP_SET_HANDLE, [h], times)? } catch { _f => {} }
+    s.order(SFTP_CLOSE, [h], [])?
+}
+
+pub fn Sftp.make_folder(mut s: Sftp, path: [u8]) fails { NetFault } {
+    try { s.order(SFTP_MAKE_FOLDER, [path], [0u8, 0, 0, 0])? } catch {
+        NetFault.Said { text } => {
+            if (try s.facts(path)) is .Ok(_) { fail NetFault.Taken }
+            fail NetFault.Said { text }
+        }
+        f => fail f
+    }
+}
+
+/// Refuses to replace anything.
+pub fn Sftp.rename(mut s: Sftp, from: [u8], to: [u8]) fails { NetFault } {
+    if (try s.facts(to)) is .Ok(_) { fail NetFault.Taken }
+    s.order(SFTP_RENAME, [from, to], [])?
+}
+
+/// A file, or a folder with everything in it.
+pub fn Sftp.remove(mut s: Sftp, path: [u8], progress: Progress) fails { NetFault } {
+    if progress.cancelled() { fail NetFault.Stopped }
+    let f = s.facts(path)?
+    if f.mode & S_IFMT == 0x4000 {
+        let l = s.list(path)?
+        for i in 0..l.len() { s.remove(child_path(path, l.raw(i)), progress)? }
+        s.order(SFTP_REMOVE_FOLDER, [path], [])?
+    } else { s.order(SFTP_REMOVE, [path], [])? }
+    progress.add(1, 0)
+}
+
+/// Fetches a file or a folder to `to`, a path nothing stands at. Links and special files are left out.
+pub fn Sftp.fetch_all(mut s: Sftp, path: [u8], to: [u8], progress: Progress) needs { std.os.Libc, FilesSys } fails { NetFault } {
+    let f = s.facts(path)?
+    match f.mode & S_IFMT {
+        0x4000 => {
+            if (try std.os.mkdir_bytes(to, 0o755)) is .Err(e) { fail NetFault.Said { text: std.os.Errno.message(e) } }
+            let l = s.list(path)?
+            for i in 0..l.len() { s.fetch_all(child_path(path, l.raw(i)), child_path(to, text_of(l.raw(i))), progress)? }
+        }
+        0x8000 | 0 => {
+            progress.expect(0, f.size)
+            s.fetch(path, to, f, progress)?
+        }
+        0xA000 => {
+            // (a link to a file is that file here; a link to a folder could lead around in circles)
+            let _ = s.ask(17, [path], [])?
+            let p = s.packet()?
+            if p.kind == SFTP_FACTS {
+                let at: u64 = 4
+                let t = net_facts(p.body, mut at)
+                if t.mode & S_IFMT == 0x8000 {
+                    progress.expect(0, t.size)
+                    s.fetch(path, to, t, progress)?
+                }
+            }
+        }
+        _ => {}
+    }
+    progress.add(1, 0)
+}
+
+/// Sends a file or a folder to `to`.
+pub fn Sftp.send_all(mut s: Sftp, from: [u8], to: [u8], progress: Progress) needs { std.os.Libc, std.tasks.Tasks, FilesSys } fails { NetFault } {
+    let st = look_at_target(from) ?? fail NetFault.Missing
+    if is_folder(st) {
+        if (look_at(from) ?? fail NetFault.Missing).mode.to_u32() & S_IFMT == 0xA000 { return }
+        s.make_folder(to)?
+        let l = try { read_folder(text_of(from))? } catch { std.os.Errno { code } => fail NetFault.Said { text: std.os.Errno.message(std.os.Errno { code }) } }
+        for i in 0..l.len() { s.send_all(child_path(from, text_of(l.raw(i))), child_path(to, text_of(l.raw(i))), progress)? }
+    } else if is_regular(st) {
+        progress.expect(0, st.size)
+        s.send_file(from, to, false, progress)?
+    }
+    progress.add(1, 0)
+}
+

@@ -1,0 +1,154 @@
+/// Colours, and the small pieces every part of the window is drawn with. The colours are those of RustyFiles' own themes.
+namespace opah
+
+@derive(Copy)
+pub struct Look {
+    dark: bool
+    /// The ground of the window, and the card on it that holds the files.
+    window: ui.Color, content: ui.Color, card: ui.Color
+    border: ui.Color, line: ui.Color
+    text: ui.Color, dim: ui.Color, faint: ui.Color
+    hover: ui.Color, press: ui.Color
+    /// A picked row, its edge, and one in a part of the window that does not have the keys.
+    pick: ui.Color, pick_edge: ui.Color, pick_idle: ui.Color
+    accent: ui.Color, on_accent: ui.Color, bad: ui.Color
+}
+
+pub const THEMES: [str; 4] = ["System", "Dark", "Light", "Black"]
+pub const ACCENTS: [(str, u32, u32); 9] = [("System", 0, 0), ("Blood", 0xFF6B6B, 0xC4314B), ("Purple", 0xC58AF9, 0x7B3FC4), ("Blue", 0x60CDFF, 0x005FB8), ("Teal", 0x4FD1C5, 0x0B7F78), ("Green", 0x7BD88F, 0x1B7F3B), ("Yellow", 0xFFD866, 0x9A6700), ("Orange", 0xFFAB70, 0xB4540A), ("Pink", 0xFF8FC7, 0xB4247A)]
+
+fn mix(ground: u32, over: u32, a: f32) -> ui.Color { ui.Color.over_srgb(ui.Color.from_rgb(ground, 1.0), ui.Color.from_rgb(over, 1.0), a) }
+
+/// `theme` is a place in [[THEMES]] other than System; `accent` one in [[ACCENTS]] other than System.
+pub fn look_of(theme: u8, accent: u64) -> Look {
+    let (_, bright, deep) = ACCENTS[if accent == 0 || accent >= ACCENTS.len() { 2 } else { accent }]
+    if theme == 2 {
+        let accent = ui.Color.from_rgb(deep, 1.0)
+        return Look {
+            dark: false, window: mix(0xF3F3F3, 0, 0.0), content: mix(0xFBFBFB, 0, 0.0), card: mix(0xFFFFFF, 0, 0.0), border: mix(0xFBFBFB, 0, 0.09), line: mix(0xFBFBFB, 0, 0.07)
+            text: mix(0xFBFBFB, 0, 0.90), dim: mix(0xFBFBFB, 0, 0.62), faint: mix(0xFBFBFB, 0, 0.45)
+            hover: mix(0xFBFBFB, 0, 0.045), press: mix(0xFBFBFB, 0, 0.085), pick: mix(0xFBFBFB, deep, 0.13), pick_edge: mix(0xFBFBFB, deep, 0.55), pick_idle: mix(0xFBFBFB, 0, 0.07)
+            accent, on_accent: ui.Color.from_rgb(0xFFFFFF, 1.0), bad: ui.Color.from_rgb(0xC42B1C, 1.0)
+        }
+    }
+    let (window, content, card) = if theme == 3 { (0x000000u32, 0x050505u32, 0x161616u32) } else { (0x1A1A1Du32, 0x131315u32, 0x2A2A2Eu32) }
+    Look {
+        dark: true, window: mix(window, 0, 0.0), content: mix(content, 0, 0.0), card: mix(card, 0, 0.0), border: mix(content, 0xFFFFFF, 0.10), line: mix(content, 0xFFFFFF, 0.08)
+        text: mix(content, 0xFFFFFF, 0.94), dim: mix(content, 0xFFFFFF, 0.70), faint: mix(content, 0xFFFFFF, 0.46)
+        hover: mix(content, 0xFFFFFF, 0.07), press: mix(content, 0xFFFFFF, 0.13), pick: mix(content, bright, 0.20), pick_edge: mix(content, bright, 0.60), pick_idle: mix(content, 0xFFFFFF, 0.10)
+        accent: ui.Color.from_rgb(bright, 1.0), on_accent: ui.Color.from_rgb(0x141414, 1.0), bad: ui.Color.from_rgb(0xFF99A4, 1.0)
+    }
+}
+
+pub fn words(mut v: ui.View<Msg>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId { v.style(ui.Style { font: ui.Font.aligned(pt, face, .Left), color: .Some(color) }) }
+
+/// A name that does not fit is cut in the middle: the end says what kind of file it is.
+pub fn cut_to(mut v: ui.View<Msg>, text: str, pt: f32, face: u8, width: f32) -> str { cut_at(mut v, text, pt, face, width, .Middle) }
+
+/// The same for words, which lose their end.
+pub fn cut_words(mut v: ui.View<Msg>, text: str, pt: f32, face: u8, width: f32) -> str { cut_at(mut v, text, pt, face, width, .Right) }
+
+fn cut_at(mut v: ui.View<Msg>, text: str, pt: f32, face: u8, width: f32, where: ui.tokens.Cut) -> str {
+    // (no letter of the font is wider than its size: most names need no measuring)
+    if text.len().to_f32() * pt * 0.62 <= width { return text.clone() }
+    let font = ui.Font.sized(pt, face)
+    let full = v.measure_text(text, font)
+    if full <= width || full <= 0.0 { return text.clone() }
+    let cells = whole(std.text.str_width(text).to_f32() * width / full)
+    ui.tokens.fit(text, std.num.max(cells, 4) - 2, where)
+}
+
+@inline
+fn line_point(at: u64, x: f32, y: f32, k: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x + LINE_DATA[at].to_f32() * k, y + LINE_DATA[at + 1].to_f32() * k) }
+
+/// Draws an icon into a painting, its box `size` points wide with a corner at (x, y).
+pub fn paint_line(mut c: ui.canvas.Ctx, icon: Line, x: f32, y: f32, size: f32, ink: ui.Color, thick: f32) {
+    let k = size / 24000.0
+    let st = ui.canvas.StrokeStyle { width: thick * size / 24.0, ink, caps: ui.CAP_ROUND }
+    let i = LINE_STARTS[icon.place()].to_u64()
+    let end = LINE_STARTS[icon.place() + 1].to_u64()
+    while i < end {
+        match LINE_DATA[i] {
+            0 => { c.line(line_point(i + 1, x, y, k), line_point(i + 3, x, y, k), st); i += 5 }
+            1 => {
+                c.arc(line_point(i + 1, x, y, k), LINE_DATA[i + 3].to_f32() * k, LINE_DATA[i + 4].to_f32() / 1000.0, LINE_DATA[i + 5].to_f32() / 1000.0, st)
+                i += 6
+            }
+            2 => { c.cubic_bezier(line_point(i + 1, x, y, k), line_point(i + 3, x, y, k), line_point(i + 5, x, y, k), line_point(i + 7, x, y, k), st); i += 9 }
+            _ => { c.quad_bezier(line_point(i + 1, x, y, k), line_point(i + 3, x, y, k), line_point(i + 5, x, y, k), st); i += 7 }
+        }
+    }
+}
+
+pub fn line_icon(mut v: ui.View<Msg>, key: str, icon: Line, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => paint_line(mut c, icon, 0.0, 0.0, size, ink, 1.9) }
+}
+
+/// The ground of something that is pressed.
+pub fn press_style(mut v: ui.View<Msg>, l: Look, on: bool, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { radius, bg: .Some(if on { l.pick_idle } else { ui.Color.clear() }), hover_bg: .Some(l.hover), pressed_bg: .Some(l.press) })
+}
+
+/// A button that is an icon.
+pub fn tool(mut v: ui.View<Msg>, l: Look, key: str, icon: Line, tip: str, on: bool, able: bool, move msg: Msg) needs { Words } {
+    let style = press_style(mut v, l, on, 6.0)
+    let label = tr(tip)
+    v.stack(key, ui.Box { w: .Fixed(34.0), h: .Fixed(32.0) }) { mut v =>
+        if able {
+            v.button_box("hit", "", .Fill, .Fill, style, move msg)
+            v.describe(0, label)
+        }
+        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", icon, 17.0, if on { l.accent } else if able { l.text } else { l.faint.with_alpha(0.35) }) }
+    }
+}
+
+/// A button with an icon that opens a menu.
+pub fn drop_tool(mut v: ui.View<Msg>, l: Look, key: str, icon: Line, tip: str, word: str, w: f32, move msg: Msg) needs { Words } {
+    let style = press_style(mut v, l, false, 6.0)
+    let label = tr(tip)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(32.0) }) { mut v =>
+        v.button_box("hit", "", .Fill, .Fill, style, move msg)
+        v.describe(0, label)
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            line_icon(mut v, "sign", icon, 17.0, l.text)
+            if word != "" { v.text("word", word, words(mut v, 13.0, ui.FACE_REGULAR, l.text)) }
+            line_icon(mut v, "more", .ChevronDown, 11.0, l.dim)
+        }
+    }
+}
+
+/// How a field looks; in an empty one the label stands in, and is fainter.
+pub fn field_style(mut v: ui.View<Msg>, l: Look, empty: bool) -> ui.StyleId {
+    v.style(ui.Style { radius: 7.0, bg: .Some(l.hover), border_w: 1.0, border: .Some(l.border), hover_border: .Some(l.faint), color: .Some(if empty { l.faint } else { l.text }), caret_ink: .Some(l.accent), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 5.0) })
+}
+
+pub fn thin_line(mut v: ui.View<Msg>, l: Look, key: str) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) }
+
+pub fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom, specified: true } }
+
+/// A bar that is filled to a part of its width.
+pub fn meter(mut v: ui.View<Msg>, l: Look, key: str, w: f32, h: f32, part: f32, ink: ui.Color) {
+    let track = v.style(ui.Style { radius: h / 2.0, bg: .Some(l.line), clip_children: true })
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: track }) { mut v =>
+        v.rect("done", ui.Box { w: .Fixed(w * std.f32.clamp(part, 0.0, 1.0)), h: .Fill, style: v.style(ui.Style { radius: h / 2.0, bg: .Some(ink) }) })
+    }
+}
+
+/// A switch, on or off.
+pub fn switch(mut v: ui.View<Msg>, l: Look, key: str, label: str, on: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(42.0), h: .Fixed(22.0) }) { mut v =>
+        let ground = v.style(ui.Style { radius: 11.0, bg: .Some(if on { l.accent } else { ui.Color.clear() }), border_w: 1.0, border: .Some(if on { l.accent } else { l.faint }) })
+        v.button_box("hit", "", .Fill, .Fill, ground, move msg)
+        v.describe(0, label)
+        v.describe_switch(on)
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0), justify: if on { .End } else { .Start } }) { mut v =>
+            v.rect("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(if on { l.on_accent } else { l.dim }), animate: true }) })
+        }
+    }
+}
+
+/// A word that is pressed: filled when it is the main one.
+pub fn word_button(mut v: ui.View<Msg>, l: Look, key: str, label: str, main: bool, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 7.0, bg: .Some(if main { l.accent } else { l.hover }), hover_bg: .Some(if main { l.accent.with_alpha(0.88) } else { l.press }), pressed_bg: .Some(if main { l.accent.with_alpha(0.75) } else { l.press }), border_w: if main { 0.0 } else { 1.0 }, border: .Some(l.border), color: .Some(if main { l.on_accent } else { l.text }), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(14.0, 5.0) })
+    v.button_box(key, label, .Hug, .Fixed(32.0), style, move msg)
+}

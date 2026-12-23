@@ -1,0 +1,91 @@
+/// The language of the window. The code says everything in English; a table gives the other languages. A sentence without a translation
+/// stays English.
+namespace opah
+
+pub shareable service Words default Words.English {
+    /// The text in the user's language.
+    fn say(text: str) -> str
+    fn speak(language: str)
+}
+
+/// English until [[Words.speak]] is asked for another language.
+pub layer Words.Spoken(): Words {
+    let known: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new())
+
+    fn say(text: str) -> str {
+        let out = text.clone()
+        known.with({ mut m => if m.get_view(text) is .Some(t) { out = t.to_owned() } })
+        out
+    }
+    fn speak(language: str) {
+        let next = words_of(language)
+        known.with({ mut m => { m = move next } })
+    }
+}
+
+/// For the command line and for tests.
+pub layer Words.English: Words {
+    fn say(text: str) -> str { text.clone() }
+    fn speak(_language: str) {}
+}
+
+pub fn tr(text: str) -> str needs { Words } { Words.say(text) }
+
+/// A sentence with a number or a name in it: `{}` is where it goes.
+pub fn tr_with(text: str, what: str) -> str needs { Words } { Words.say(text).replace("{}", what) }
+
+/// "1 item", "5 items"
+pub fn items_text(n: u64) -> str needs { Words } { if n == 1 { tr("1 item") } else { tr_with("{} items", "$n") } }
+
+fn words_of(language: str) -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    let text = table_of(language)
+    for line in text.lines() {
+        let at = try { line.find("\t")? } catch { std.NotFound => continue }
+        out.insert(line[0..at].clone(), line[at + 1..line.len()].clone())
+    }
+    // The marks of a number are words too: "1,234.5" is "1.234,5" in German and "1 234,5" in French.
+    let base = if language.len() > 2 && language.byte(2) == '-' { language[0..2].clone() } else { language.clone() }
+    let (dots, spaces) = (false, false)
+    for l in ["es-ES", "de-DE", "it-IT", "nl-NL", "tr", "pt-BR", "id-ID", "vi", "da", "el", "ro-RO", "hr-HR", "sr-Cyrl", "ca"] { if l == language { dots = true } }
+    for l in ["fr", "ru", "pl", "pt", "cs", "sk", "uk", "be", "bg", "sv", "nb", "fi", "hu", "lt", "lv", "sq", "af", "hy", "ka"] { if l == base { spaces = !dots } }
+    if dots || spaces {
+        out.insert(".", ",")
+        out.insert(",", if dots { "." } else { "\u{a0}" })
+    }
+    out
+}
+
+/// A number written the English way, with the marks of the user's language.
+pub fn local_number(text: str) -> str needs { Words } {
+    let (point, comma) = (tr("."), tr(","))
+    if point == "." && comma == "," { return text.clone() }
+    let out = ""
+    for i in 0..text.len() { out.push(if text.byte(i) == '.' { point } else if text.byte(i) == ',' { comma } else { text[i..i + 1] }) }
+    out
+}
+
+/// A size as the user reads it.
+pub fn size_said(bytes: u64) -> str needs { Words } {
+    if bytes > 1 && bytes < 1024 { "$bytes ${tr("bytes")}" } else { local_number(size_text(bytes)) }
+}
+
+/// The language of the table that fits what the system says ("es_ES.UTF-8"), or "en".
+pub fn language_for(wanted: str) -> str {
+    let w = wanted.replace("_", "-")
+    let end: u64 = 0
+    while end < w.len() && w.byte(end) != '.' && w.byte(end) != '@' { end += 1 }
+    let full = w[0..end].clone()
+    let short = full.clone()
+    if full.len() > 2 { short = if full.byte(2) == '-' { full[0..2].clone() } else { full.clone() } }
+    if short == "zh" { return if full.ends_with("TW") || full.ends_with("HK") || full.ends_with("Hant") { "zh-Hant" } else { "zh-Hans" } }
+    if short == "es" && full != "es" && full != "es-ES" { return "es-419" }
+    for (code, _) in LANGUAGES { if code == full { return code.clone() } }
+    for (code, _) in LANGUAGES { if code == short || code.starts_with("$short-") { return code.clone() } }
+    "en"
+}
+
+pub fn system_language() -> str needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] { if std.sys.Env.var_non_empty(name) is .Some(v) { return language_for(v) } }
+    "en"
+}

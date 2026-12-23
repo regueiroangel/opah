@@ -1,0 +1,236 @@
+/// What the unpackers of archives share: the window they write to and copy from, and how they hand over what is ready.
+namespace opah
+
+/// The longest run a decoder writes between two looks at the room that is left.
+const WINDOW_SLACK: u64 = 4400
+
+/// The last `dict` bytes that were unpacked, and room for more. It is one straight piece of memory: when it is full, the part that
+/// may still be copied from moves to the front.
+pub struct Window {
+    buf: Vec<u8>
+    /// Where the next byte goes.
+    at: u64
+    /// Everything before this was handed over.
+    sent: u64
+    dict: u64
+    /// How many bytes were moved out of the front.
+    gone: u64
+}
+
+/// `expected` is how much will be unpacked, or the largest number where nobody knows. `held` is how much a decoder may keep back
+/// before it hands it over.
+pub fn Window.new(dict: u64, held: u64, expected: u64) -> Window {
+    let room = std.num.max<u64>(dict, held + 4194304)
+    let size = std.num.min<u64>(expected, dict + room)
+    Window { buf: Vec.filled(size + WINDOW_SLACK, 0u8), at: 0, sent: 0, dict, gone: 0 }
+}
+
+pub fn Window.position(w: Window) -> u64 { w.gone + w.at }
+
+/// The index a decoder may write up to before it calls `make_room` again.
+@inline
+fn Window.end(w: Window) -> u64 { w.buf.len() - WINDOW_SLACK }
+
+/// Makes the window forget what it handed over and no longer needs.
+fn Window.make_room(mut w: Window) {
+    if w.at < w.end() { return }
+    let keep = std.num.min<u64>(w.dict, w.at)
+    let cut = std.num.min<u64>(w.at - keep, w.sent)
+    if cut == 0 {
+        // (more came than was promised)
+        let more = w.buf.len() / 2 + WINDOW_SLACK
+        let _ = w.buf.write_spare_u8(more, |mut s: std.bytes.SpareWriter| -> () { s.fill(0u8, more) })
+        return
+    }
+    w.buf.copy_within(0, cut, w.at - cut)
+    w.at -= cut
+    w.sent -= cut
+    w.gone += cut
+}
+
+/// Writes bytes as they are; the caller has looked at the room.
+fn Window.put(mut w: Window, data: [u8]) {
+    let to: [u8] = w.buf.slice_mut(w.at, w.at + data.len)
+    let _ = std.slice.copy_from(mut to, data)
+    w.at += data.len
+}
+
+/// Hands over what is ready. False when the receiver wants no more.
+fn Window.send(mut w: Window, sink: |[u8]| -> bool) -> bool {
+    if w.sent == w.at { return true }
+    let from = w.sent
+    w.sent = w.at
+    sink(w.buf.view_of()[from..w.at])
+}
+
+/// Copies `len` bytes from `dist` bytes back. The caller has checked `dist` and the room.
+@inline
+fn copy_back(mut b: [u8], at: u64, dist: u64, len: u64) {
+    let from = at - dist
+    if dist >= len {
+        std.slice.copy_within(mut b, at, from, len)
+        return
+    }
+    if dist == 1 {
+        let v = b[from]
+        for i in at..at + len { b[i] = v }
+        return
+    }
+    std.slice.copy_within(mut b, at, from, dist)
+    let done = dist
+    while done < len {
+        let n = std.num.min<u64>(done, len - done)
+        std.slice.copy_within(mut b, at + done, at, n)
+        done += n
+    }
+}
+
+/// A reader of bits, the first one in the highest place. Past the end it reads zeros and remembers that it did.
+@derive(Copy)
+pub struct HighBits { at: u64, hold: u64, have: u64, over: u64 }
+
+pub fn HighBits.new(at: u64) -> HighBits { HighBits { at, hold: 0, have: 0, over: 0 } }
+
+/// Makes at least 32 bits ready (56 where the input goes on).
+@inline
+@overflow(wrap)
+fn HighBits.fill(mut b: HighBits, src: [u8]) {
+    if b.have >= 32 { return }
+    if b.at + 8 <= src.len {
+        b.hold |= std.bytes.load_u64_be(src, b.at) >> b.have
+        let n = (63 - b.have) >> 3
+        b.at += n
+        b.have += n * 8
+        // (bits below `have` may be set already; they are the same ones that are read again)
+        return
+    }
+    while b.have <= 56 {
+        if b.at < src.len {
+            b.hold |= src[b.at].to_u64() << (56 - b.have)
+        } else {
+            b.over += 1
+        }
+        b.at += 1
+        b.have += 8
+    }
+}
+
+@inline
+@overflow(wrap)
+fn HighBits.drop(mut b: HighBits, n: u64) {
+    b.hold = b.hold << n
+    b.have -= n
+}
+
+/// The next `n` bits, at most 32, after `fill`.
+@inline
+@overflow(wrap)
+fn HighBits.take(mut b: HighBits, n: u64) -> u64 {
+    let v = (b.hold >> 1) >> (63 - n)
+    b.hold = b.hold << n
+    b.have -= n
+    v
+}
+
+@inline
+fn HighBits.read(mut b: HighBits, src: [u8], n: u64) -> u64 {
+    b.fill(src)
+    b.take(n)
+}
+
+/// How many bits were read.
+@inline
+@overflow(wrap)
+fn HighBits.position(b: HighBits) -> u64 { b.at * 8 - b.have }
+
+/// Whether it read more than there was. (Up to eight bytes ahead are held without being used.)
+@inline
+fn HighBits.past(b: HighBits, src: [u8]) -> bool { b.position() > src.len * 8 }
+
+const HUFF_QUICK: u64 = 10
+
+/// A table of prefix codes, at most `longest` bits each, read from the highest bit on.
+pub struct HighCodes {
+    /// For the next ten bits: the symbol times 32 and the length of its code, or 0 for a longer code.
+    quick: Vec<u32>
+    /// For every length, the first 20-bit pattern that is beyond its codes, and how to get from a code to its symbol.
+    limit: [u32; 22]
+    base: [i32; 22]
+    symbols: Vec<u16>
+    longest: u64
+}
+
+pub fn HighCodes.empty() -> HighCodes { HighCodes { quick: [], limit: [0; 22], base: [0; 22], symbols: [], longest: 0 } }
+
+const NO_SYMBOL: u64 = 65535
+
+/// None for lengths that no code can have. An incomplete code is allowed: the archivers write them for a single symbol.
+@overflow(wrap)
+pub fn HighCodes.new(lengths: [u8]) -> Option<HighCodes> {
+    let count: [u32; 22] = [0; 22]
+    let longest: u64 = 0
+    for l in lengths {
+        if l > 20 { return .None }
+        count[l.to_u64()] += 1
+        if l.to_u64() > longest { longest = l.to_u64() }
+    }
+    count[0] = 0
+    let t = HighCodes { quick: Vec.filled(1u64 << HUFF_QUICK, 0u32), limit: [0; 22], base: [0; 22], symbols: [], longest }
+    let next: [u32; 22] = [0; 22]
+    let place: [u32; 22] = [0; 22]
+    let code: u32 = 0
+    let n: u32 = 0
+    for len in 1..21 {
+        next[len] = code
+        place[len] = n
+        t.base[len] = n.to_i32() - code.to_i32()
+        code += count[len]
+        if code > 1u32 << len.to_u32() { return .None }
+        t.limit[len] = code << (20 - len.to_u32())
+        n += count[len]
+        code = code << 1
+    }
+    t.symbols = Vec.filled(n.to_u64(), 0u16)
+    for s in 0..lengths.len {
+        let len = lengths[s].to_u64()
+        if len == 0 { continue }
+        t.symbols[place[len].to_u64()] = s.to_u16()
+        place[len] += 1
+        if len <= HUFF_QUICK {
+            let from = next[len].to_u64() << (HUFF_QUICK - len)
+            for i in from..from + (1u64 << (HUFF_QUICK - len)) { t.quick[i] = (s.to_u32() << 5) | len.to_u32() }
+        }
+        next[len] += 1
+    }
+    .Some(t)
+}
+
+/// The next symbol, after `fill`; NO_SYMBOL where the bits are no code.
+@inline
+@overflow(wrap)
+fn HighCodes.next(t: HighCodes, mut b: HighBits) -> u64 {
+    if t.quick.len() == 0 { return NO_SYMBOL }
+    let e = t.quick[b.hold >> (64 - HUFF_QUICK)]
+    if e != 0 {
+        b.drop((e & 31).to_u64())
+        return (e >> 5).to_u64()
+    }
+    t.next_long(mut b)
+}
+
+@inline(never)
+@overflow(wrap)
+fn HighCodes.next_long(t: HighCodes, mut b: HighBits) -> u64 {
+    let peek = (b.hold >> 44).to_u32()
+    let len = HUFF_QUICK + 1
+    while len <= t.longest {
+        if peek < t.limit[len] {
+            let code = (peek >> (20 - len.to_u32())).to_i32()
+            b.drop(len)
+            let at = (code + t.base[len]).to_u64()
+            return if at < t.symbols.len() { t.symbols[at].to_u64() } else { NO_SYMBOL }
+        }
+        len += 1
+    }
+    NO_SYMBOL
+}

@@ -1,0 +1,193 @@
+/// The programs that are installed: their names, pictures and how they start. The dock shows them.
+namespace opah
+
+/// `id` names it for the desktop ("org.gnome.Nautilus"), `file` is what starts it: a .desktop file, a .app folder or a .lnk. `words` are more
+/// words it is found by, in lower case. `mark` is what its name looks like among the units of systemd.
+pub struct Program { id: str, name: str, about: str, words: str, file: str, icon: str, mark: str }
+
+/// Every program with a name to show, sorted by it. `language` is "es" or "pt-BR".
+pub fn programs(language: str) -> Vec<Program> needs { std.sys.Fs, Given, std.sys.Process } {
+    let out: Vec<Program> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    if std.os.target() is .Linux {
+        for base in data_folders() { linux_programs("$base/applications", "", language, mut seen, mut out) }
+    } else if std.os.target() is .MacOs {
+        for base in ["/Applications", "/System/Applications", "/System/Applications/Utilities", "${Given.var("HOME") ?? ""}/Applications"] {
+            for e in (std.sys.Fs.list(base) ?? []) { if e.name.ends_with(".app") { add_program(e.name[0..e.name.len() - 4].clone(), "$base/${e.name}", mut seen, mut out) } }
+        }
+    } else {
+        for base in [Given.var("ProgramData") ?? "C:\\ProgramData", Given.var("APPDATA") ?? ""] { shortcuts("$base\\Microsoft\\Windows\\Start Menu\\Programs", 0, mut seen, mut out) }
+    }
+    out.sort_by({ a, b => a.name.lower().cmp(b.name.lower()) })
+    out
+}
+
+fn add_program(name: str, file: str, mut seen: std.Map<str, bool>, mut out: Vec<Program>) {
+    if seen.contains(name) { return }
+    seen.insert(name.clone(), true)
+    out.push(Program { id: name.clone(), name: name.clone(), about: "", words: "", file: file.clone(), icon: file.clone(), mark: name.clone() })
+}
+
+/// The shortcuts of the Start menu of Windows, folders and all.
+fn shortcuts(folder: str, depth: u64, mut seen: std.Map<str, bool>, mut out: Vec<Program>) needs { std.sys.Fs } {
+    if depth > 4 { return }
+    for e in (std.sys.Fs.list(folder) ?? []) {
+        if e.name.ends_with(".lnk") {
+            let low = e.name.lower().clone()
+            let name = e.name[0..e.name.len() - 4].clone()
+            if !low.contains("uninstall") { add_program(name, "$folder\\${e.name}", mut seen, mut out) }
+        } else if e.kind is .Dir { shortcuts("$folder\\${e.name}", depth + 1, mut seen, mut out) }
+    }
+}
+
+/// The folders with applications and icons, the user's own first.
+fn data_folders() -> Vec<str> needs { Given } {
+    let home = Given.var("HOME") ?? ""
+    let own = Given.var("XDG_DATA_HOME") ?? ""
+    let out: Vec<str> = [if own.starts_with("/") { own } else { "$home/.local/share" }]
+    let system = Given.var("XDG_DATA_DIRS") ?? ""
+    if system == "" { system = "/usr/local/share:/usr/share" }
+    for d in system.split(":") { if d.starts_with("/") { out.push(if d.ends_with("/") { d[0..d.len() - 1].clone() } else { d.clone() }) } }
+    for d in ["$home/.local/share/flatpak/exports/share", "/var/lib/flatpak/exports/share", "/var/lib/snapd/desktop", "/usr/share"] { if !out.contains(d) { out.push(d.clone()) } }
+    out
+}
+
+fn linux_programs(folder: str, before: str, language: str, mut seen: std.Map<str, bool>, mut out: Vec<Program>) needs { std.sys.Fs } {
+    for e in (std.sys.Fs.list(folder) ?? []) {
+        let path = "$folder/${e.name}"
+        if e.name.ends_with(".desktop") {
+            let id = "$before${e.name[0..e.name.len() - 8]}"
+            // (a file of the user hides the system's of the same name)
+            if seen.contains(id) { continue }
+            seen.insert(id.clone(), true)
+            if program_of(id, path, std.sys.Fs.read_text(path) ?? "", language) is .Some(p) { out.push(p) }
+        } else if e.kind is .Dir && before == "" { linux_programs(path, "${e.name}-", language, mut seen, mut out) }
+    }
+}
+
+/// Reads a .desktop file; None for what is not to be shown.
+pub fn program_of(id: str, path: str, text: str, language: str) -> Option<Program> {
+    let p = Program { id: id.clone(), name: "", about: "", words: "", file: path.clone(), icon: "", mark: unit_mark(id) }
+    let inside = false
+    let short = first_part(language, "-")
+    let names: [u8; 3] = [0, 0, 0]
+    let runs = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            if inside { break }
+            inside = line == "[Desktop Entry]"
+            continue
+        }
+        if !inside || line.starts_with("#") { continue }
+        let at = try { line.find("=")? } catch { std.NotFound => continue }
+        let key = line[0..at].trim()
+        let value = line[at + 1..line.len()].trim()
+        // (how well a line speaks the user's language: 1 no language, 2 "es", 3 "es_ES")
+        let fits: u8 = 1
+        let base = key
+        if key.ends_with("]") {
+            let open = try { key.find("[")? } catch { std.NotFound => continue }
+            let tongue = key[open + 1..key.len() - 1].clone()
+            let of = tongue.replace("_", "-")
+            fits = if of == language { 3 } else if of == short { 2 } else { 0 }
+            base = key[0..open]
+            if fits == 0 { continue }
+        }
+        match base {
+            "Type" => if value != "Application" { return .None }
+            "NoDisplay" | "Hidden" => if value == "true" { return .None }
+            "Exec" => runs = true
+            "DBusActivatable" => if value == "true" { runs = true }
+            "Icon" => if fits == 1 { p.icon = value.clone() }
+            "Name" => if fits > names[0] {
+                names[0] = fits
+                p.name = value.clone()
+            }
+            "Comment" => if fits > names[1] {
+                names[1] = fits
+                p.about = value.clone()
+            }
+            "Keywords" | "GenericName" => p.words = "${p.words} ${value.lower().replace(";", " ")}"
+            _ => {}
+        }
+    }
+    if p.name == "" || !runs { .None } else { .Some(p) }
+}
+
+fn first_part(text: str, sign: str) -> str {
+    let at = try { text.find(sign)? } catch { std.NotFound => return text.clone() }
+    text[0..at].clone()
+}
+
+/// A name as systemd writes it in the name of a unit: "t3-code" is "t3\x2dcode".
+fn unit_mark(id: str) -> str { id.replace("-", "\\x2d") }
+
+/// The units of the programs that run. Desktops put each program they start in one of its own, named after it.
+pub fn running_units() -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<str> = []
+    if !(std.os.target() is .Linux) { return out }
+    // (the link itself belongs to root)
+    let id = (look_at(bytes_of("/proc/self/.")) ?? return out).uid
+    for part in ["app.slice", "app-graphical.slice", "session.slice"] {
+        for e in (std.sys.Fs.list("/sys/fs/cgroup/user.slice/user-$id.slice/user@$id.service/$part") ?? []) {
+            if e.name.starts_with("app-") || e.name.starts_with("dbus-") || e.name.starts_with("snap.") { out.push(e.name.clone()) }
+        }
+    }
+    out
+}
+
+/// Whether one of the units is that of the program.
+pub fn runs_in(p: Program, units: [str]) -> bool {
+    for u in units {
+        let at = try { u.find("-${p.mark}")? } catch { std.NotFound => continue }
+        let end = at + 1 + p.mark.len()
+        // (after the name comes the number of the process, or the kind of unit)
+        if end < u.len() && (u.byte(end) == '-' || u.byte(end) == '@' || u.byte(end) == '.' && u.ends_with(".scope") && u.len() == end + 6) { return true }
+    }
+    false
+}
+
+/// Starts a program, in a unit of its own where there is systemd, so that the dock knows it by its name.
+pub fn start_program(p: Program) -> bool needs { std.sys.Process } {
+    if std.os.target() is .MacOs { return start_apart(["open", p.file.clone()]) }
+    if std.os.target() is .Windows { return start_apart(["explorer.exe", native_path(p.file)]) }
+    let unit = "app-opah-${p.mark}-${std.perf.now_ns() / 1000 % 10000000000}"
+    if start_apart(["systemd-run", "--user", "--scope", "--quiet", "--slice=app.slice", "--unit=$unit", "gio", "launch", p.file.clone()]) { return true }
+    start_apart(["gtk-launch", p.id.clone()])
+}
+
+const ICON_SIZES: [str; 8] = ["128x128", "96x96", "256x256", "64x64", "512x512", "scalable", "48x48", "32x32"]
+
+/// The file with the picture of a program.
+pub fn icon_file(name: str) -> Option<str> needs { std.sys.Fs, Given, std.sys.Process } {
+    if name == "" { return .None }
+    if std.os.target() is .MacOs {
+        // (the picture of a program is named in its own list; most have just one)
+        let inside = "$name/Contents/Resources"
+        let said = run_tool("defaults", ["read", "$name/Contents/Info", "CFBundleIconFile"], 4096, 3) ?? []
+        let named = text_of(said).trim().clone()
+        if named != "" { return .Some(if named.ends_with(".icns") { "$inside/$named" } else { "$inside/$named.icns" }) }
+        for e in (std.sys.Fs.list(inside) ?? []) { if e.name.ends_with(".icns") { return .Some("$inside/${e.name}") } }
+        return .None
+    }
+    if name.starts_with("/") { return if (std.sys.Fs.exists(name) ?? false) { .Some(name.clone()) } else { .None } }
+    let bases = data_folders()
+    for theme in ["hicolor", "Adwaita", "breeze"] {
+        for size in ICON_SIZES {
+            for base in bases {
+                // (breeze turns the two around: apps/48/name.svg)
+                let folder = if theme == "breeze" { "$base/icons/$theme/apps/${first_part(size, "x")}" } else { "$base/icons/$theme/$size/apps" }
+                for kind in ["png", "svg"] {
+                    let path = "$folder/$name.$kind"
+                    if (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+                }
+            }
+        }
+    }
+    for base in bases { for kind in ["png", "svg", "xpm"] {
+        let path = "$base/pixmaps/$name.$kind"
+        if (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+    } }
+    .None
+}

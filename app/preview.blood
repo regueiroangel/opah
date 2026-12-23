@@ -1,0 +1,139 @@
+/// The pane on the right: the picture of the picked file, what is known about it, its first lines, and the buttons to play and to turn pages.
+namespace opah
+
+fn draw_preview(a: App, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let t: view Tab = a.tab()
+    let w = PREVIEW_W - 25.0
+    v.rect("look-line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) })
+    v.scroll("look", ui.Box { w: .Fixed(PREVIEW_W - 1.0), h: .Fill }) { mut v => v.col("in", ui.Box { w: .Fixed(PREVIEW_W - 1.0), h: .Hug, gap: 9.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        let Some(i) = t.single() else {
+            v.col("none", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 70.0) }) { mut v =>
+                line_icon(mut v, "sign", if t.picks > 1 { .Files } else { .Eye }, 40.0, l.faint)
+                v.text("why", if t.picks > 1 { tr_with("{} items selected", "${t.picks}") } else { tr("Select an item to preview") }, words(mut v, 12.5, ui.FACE_REGULAR, l.dim))
+            }
+            return
+        }
+        let e: view Entry = t.list.entries[i]
+        let path = t.path_of(i)
+        let ours = same_path(path, a.preview_of)
+        // the picture on a ground of its own
+        let frame = v.style(ui.Style { radius: 8.0, bg: .Some(l.hover), clip_children: true })
+        let shot = if ours { a.picture } else { Option<(ui.ImageId, f32, f32)>.None }
+        let high: f32 = if shot is .Some((_, pw, ph)) { std.f32.clamp(w * ph / pw, 90.0, 320.0) } else { 150.0 }
+        v.col("frame", ui.Box { w: .Fill, h: .Fixed(high), align: .Center, justify: .Center, style: frame }) { mut v =>
+            if shot is .Some((id, pw, ph)) {
+                let scale = std.num.min(std.num.min(w / pw, high / ph), if pw < 128.0 { 2.0 } else { 6.0 })
+                v.image("picture", ui.Size { w: pw * scale, h: ph * scale }, id)
+            } else if a.icons.len() > 0 { v.image("icon", ui.Size { w: 72.0, h: 72.0 }, a.icons[icon_of(e, t.list.ext(i)).place()]) }
+        }
+        if ours && a.preview is .Shown {
+            if a.seen.plays > 0 { draw_player(a, l, w, mut v) }
+            if a.seen.pages > 1 {
+                v.row("pages", ui.Box { h: .Fixed(28.0), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                    small_tool(mut v, l, "before", .ChevronLeft, tr("Previous"), 28.0, 15.0, .Do { act: .PageBefore })
+                    v.text("page", "${a.page} / ${a.seen.pages}", words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+                    small_tool(mut v, l, "after", .ChevronRight, tr("Next"), 28.0, 15.0, .Do { act: .PageAfter })
+                }
+            }
+        }
+        v.text_box("name", t.shown_name(i), .Fill, .Hug, words(mut v, 14.0, ui.FACE_SEMIBOLD, l.text))
+        thin_line(mut v, l, "line")
+        v.col("facts", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            fact(mut v, l, w, tr("Type"), type_text(e, t.list.ext(i)))
+            if !e.is_dir() { fact(mut v, l, w, tr("Size"), "${size_said(e.size)} (${local_number(grouped(e.size))} ${tr("bytes")})") } else if a.folder_sizes.get_cloned(text_of(path)) is .Some(n) { if n != SIZE_WAITS { fact(mut v, l, w, tr("Size"), size_said(n)) } }
+            if ours { for (name, value) in a.seen.facts { fact(mut v, l, w, tr(name), if name == "Unpacked size" { local_number(value) } else { value }) } }
+            fact(mut v, l, w, if t.showing == .Trash { tr("Date deleted") } else { tr("Modified") }, date_text(e.modified_ms, .Local, a.now_ms))
+            if e.created_ms != 0 && e.created_ms != e.modified_ms { fact(mut v, l, w, tr("Created"), date_text(e.created_ms, .Local, a.now_ms)) }
+            if e.mode != 0 { fact(mut v, l, w, tr("Permissions"), mode_text(e.mode)) }
+            fact(mut v, l, w, tr("Location"), text_of(parent_of(path)))
+        }
+        if ours && !a.seen.lines.is_empty() { draw_lines(a, l, w, mut v) }
+        if ours && a.seen.note != "" { v.text_box("note", tr(a.seen.note), .Fill, .Hug, words(mut v, 12.0, ui.FACE_REGULAR, l.dim)) }
+        if ours && a.preview is .Waiting { v.text("wait", tr("Loading…"), words(mut v, 12.0, ui.FACE_REGULAR, l.dim)) }
+        if e.is_dir() || t.showing != .Folder && t.showing != .Found && t.showing != .Tagged { return }
+        if a.sums is .Some(s) {
+            v.col("sums", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                for (name, sum) in [("CRC32", s.crc32.clone()), ("MD5", s.md5.clone()), ("SHA-1", s.sha1.clone()), ("SHA-256", s.sha256.clone())] {
+                    v.col(name, ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("name", name, words(mut v, 11.0, ui.FACE_MEDIUM, l.dim))
+                        // (a long sum has no place to break: it is cut into two lines)
+                        for k in 0..(sum.len() + 39) / 40 { v.text("part$k", sum[k * 40..std.num.min(k * 40 + 40, sum.len())], words(mut v, 10.0, ui.FACE_MONO, l.text)) }
+                    }
+                }
+            }
+        } else { word_button(mut v, l, "hash", tr("Calculate hash (MD5, SHA…)"), false, .Do { act: .Hash }) }
+    } }
+}
+
+/// 1150704 as "1,150,704".
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+fn fact(mut v: ui.View<Msg>, l: Look, w: f32, name: str, value: str) {
+    if value == "" { return }
+    v.row(name, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.text_box("name", cut_to(mut v, name, 11.5, ui.FACE_REGULAR, 88.0), .Fixed(90.0), .Hug, words(mut v, 11.5, ui.FACE_REGULAR, l.dim))
+        v.text_box("value", value, .Fixed(w - 98.0), .Hug, words(mut v, 11.5, ui.FACE_REGULAR, l.text))
+    }
+}
+
+fn draw_player(a: App, l: Look, w: f32, mut v: ui.View<Msg>) needs { Words } {
+    v.row("player", ui.Box { h: .Fixed(34.0), align: .Center, gap: 9.0 }) { mut v =>
+        let round = v.style(ui.Style { radius: 16.0, bg: .Some(l.accent), hover_bg: .Some(l.accent.with_alpha(0.85)), pressed_bg: .Some(l.accent.with_alpha(0.7)) })
+        v.stack("play", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
+            v.button_box("hit", "", .Fill, .Fill, round, .Do { act: .Play })
+            v.describe(0, tr(if a.playing { "Pause" } else { "Play" }))
+            v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", if a.playing { .Pause } else { .Play }, 15.0, l.on_accent) }
+        }
+        let at = a.play_ms / 1000
+        v.text("at", clock_text(at), words(mut v, 11.0, ui.FACE_REGULAR, l.dim))
+        let long = w - 41.0 - 96.0
+        v.col("track", ui.Box { w: .Fixed(long), h: .Fixed(20.0), justify: .Center }) { mut v => meter(mut v, l, "bar", long, 4.0, a.play_ms.to_f32() / (a.seen.plays * 1000).to_f32(), l.accent) }
+        v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Seek { part: e.x / long }), _ => .Pass } }
+        v.text("all", clock_text(a.seen.plays), words(mut v, 11.0, ui.FACE_REGULAR, l.dim))
+    }
+}
+
+fn tone_ink(l: Look, tone: syntax.Tone) -> ui.Color {
+    let (dark, light) = match tone {
+        .Keyword => (0xC58AF9u32, 0x7B3FC4u32)
+        .StringLit => (0x7BD88Fu32, 0x1B7F3Bu32)
+        .Comment => (0x7D8590u32, 0x6E7781u32)
+        .Number | .Constant => (0xFFAB70u32, 0xB4540Au32)
+        .Type => (0x60CDFFu32, 0x005FB8u32)
+        .Function => (0xFFD866u32, 0x8A5A00u32)
+        .Property | .Parameter => (0x9CDCFEu32, 0x0B5CADu32)
+        .Addition => (0x7BD88Fu32, 0x1B7F3Bu32)
+        .Deletion => (0xFF99A4u32, 0xC42B1Cu32)
+        _ => return l.text
+    }
+    ui.Color.from_rgb(if l.dark { dark } else { light }, 1.0)
+}
+
+/// The first lines of a text, code in colours.
+fn draw_lines(a: App, l: Look, w: f32, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { radius: 8.0, bg: .Some(l.hover), clip_children: true })
+    let letter_w = v.measure_text("0", ui.Font.sized(10.5, ui.FACE_MONO))
+    let most = whole((w - 18.0) / std.num.max(letter_w, 1.0))
+    let lexer = syntax.start(a.seen.language)
+    v.col("lines", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(9.0), style: ground }) { mut v =>
+        for k in 0..std.num.min(a.seen.lines.len(), 60) {
+            let line = ui.tokens.fit(a.seen.lines[k].replace("\t", "    "), most, .Right)
+            let spans: Vec<syntax.Span> = []
+            syntax.lex_line(mut lexer, line, mut spans)
+            v.row_ix(k, ui.Box { w: .Fill, h: .Fixed(15.0) }) { mut v =>
+                for n in 0..spans.len() {
+                    let s = spans[n]
+                    if s.end > s.start && s.end <= line.len() { v.text("s$n", line[s.start..s.end], words(mut v, 10.5, ui.FACE_MONO, tone_ink(l, s.tone))) }
+                }
+            }
+        }
+    }
+}

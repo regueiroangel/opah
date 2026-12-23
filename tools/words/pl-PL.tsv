@@ -1,0 +1,106 @@
+A folder cannot go into itself	Folder nie zmieści się sam w sobie
+A name cannot end with a dot or a space	Nazwa nie może kończyć się kropką ani spacją
+All commands…	Wszystkie polecenia…
+An item is no longer there	Elementu już tam nie ma
+Another item gets the same name	Inny element otrzyma tę samą nazwę
+Aperture	Przysłona
+Ask before anything is deleted permanently	Pytaj przed trwałym usunięciem
+Bit rate	Przepływność
+Blood	Krew
+Bluetooth	Bluetooth
+Close the desktop	Zamknij pulpit
+Close the dock	Zamknij dok
+Command or place	Polecenie lub miejsce
+Compare folders	Porównaj foldery
+Compare folders by content	Porównaj foldery według zawartości
+Compared	Porównano
+Comparing files	Porównywanie plików
+Connect to a server	Połącz z serwerem
+Connect to a server…	Połącz z serwerem…
+Control center	Centrum sterowania
+Convert to	Konwertuj na
+Convert to…	Konwertuj na…
+Converted	Przekonwertowano
+Converting	Konwertowanie
+Copied	Skopiowano
+Copy the items to this computer first	Najpierw skopiuj elementy na ten komputer
+Creating	Tworzenie
+Dates as time passed	Daty jako upływ czasu
+Duplicate files	Zduplikowane pliki
+Empty the trash?	Opróżnić kosz?
+Emptying the trash	Opróżnianie kosza
+Encrypted	Zaszyfrowany
+Ethernet	Ethernet
+Exposure	Ekspozycja
+Extracted	Rozpakowano
+Files whose name starts with a dot	Pliki, których nazwa zaczyna się od kropki
+Find duplicate files	Znajdź zduplikowane pliki
+Focal length	Ogniskowa
+Folders with the same name are joined. What should happen to the files?	Foldery o tej samej nazwie zostaną połączone. Co zrobić z plikami?
+Genre	Gatunek
+In the grid; Ctrl and the wheel change it too	W siatce; Ctrl i kółko myszy też go zmieniają
+It can be taken out now	Można już odłączyć
+It is not there	Nie ma go tam
+Items cannot be taken out of an archive	Nie można usuwać elementów z archiwum
+Items cannot go into an archive: pack them anew	Nie można dodać elementów do archiwum: spakuj je na nowo
+Maximize	Maksymalizuj
+Minimize	Minimalizuj
+Moved	Przeniesiono
+Moved to the trash	Przeniesiono do kosza
+New tabs show pictures in place of rows	Nowe karty pokazują obrazy zamiast wierszy
+No differences	Brak różnic
+No item has this tag yet	Żaden element nie ma jeszcze tego znacznika
+No terminal is installed	Nie zainstalowano terminala
+Nothing to convert to: select pictures, films, songs or documents	Nie ma czego konwertować: wybierz obrazy, filmy, utwory lub dokumenty
+Open folders as a grid	Otwieraj foldery jako siatkę
+Page size	Strona
+Password (empty: SSH key or guest)	Hasło (puste: klucz SSH lub gość)
+Password (optional, AES-256)	Hasło (opcjonalne, AES-256)
+Pictures, films, songs, documents and fonts show what is in them	Obrazy, filmy, utwory, dokumenty i czcionki pokazują swoją zawartość
+Pinned folders, drives, servers and tags	Przypięte foldery, dyski, serwery i znaczniki
+Regex	Regex
+Renaming	Zmiana nazwy
+Restored	Przywrócono
+Restoring	Przywracanie
+Right-click an app to pin it	Kliknij aplikację prawym przyciskiem, aby ją przypiąć
+Search apps, files and the web	Szukaj aplikacji, plików i w sieci
+Searching	Wyszukiwanie
+Select what differs	Zaznacz różnice
+Space taken by the copies: {}	Miejsce zajęte przez kopie: {}
+System follows the desktop, Black is for OLED screens	System podąża za pulpitem; Czarny jest dla ekranów OLED
+Taken	Wykonano
+Taken back	Cofnięto
+The archive is damaged or of an unknown kind	Archiwum jest uszkodzone lub nieznanego typu
+The archive is too large	Archiwum jest za duże
+The archive names a path outside its folder	Archiwum wskazuje ścieżkę poza swoim folderem
+The archive needs a password	Archiwum wymaga hasła
+The connection was lost	Utracono połączenie
+The file cannot be read	Nie można odczytać pliku
+The folder has another item with this name	Folder ma już element o tej nazwie
+The other machine wants a password or a key	Drugi komputer wymaga hasła lub klucza
+The other side answered something else	Druga strona odpowiedziała coś innego
+The other side refused	Druga strona odmówiła
+The other side speaks no SFTP	Druga strona nie obsługuje SFTP
+The pane on the right with the picture and the facts of the selected file	Panel po prawej z obrazem i danymi wybranego pliku
+The sound could not be played	Nie udało się odtworzyć dźwięku
+There is nothing to undo	Nie ma czego cofnąć
+These items are in the trash; Shift+Delete deletes them permanently	Te elementy są w koszu; Shift+Delete usuwa je trwale
+These items cannot go to the trash	Tych elementów nie można przenieść do kosza
+This file cannot be shown	Nie można pokazać tego pliku
+This is no address	To nie jest adres
+This is no address of a server	To nie jest adres serwera
+Trash emptied	Opróżniono kosz
+Undoing the copy	Cofanie kopiowania
+Undoing the move	Cofanie przeniesienia
+Undoing the rename	Cofanie zmiany nazwy
+Undoing the trash	Wyjmowanie z kosza
+Used for selection, icons and buttons	Dla zaznaczenia, ikon i przycisków
+User name	Nazwa użytkownika
+Words, *.pdf, ext:jpg,png or a pattern like img-?.png	Słowa, *.pdf, ext:jpg,png lub wzorzec jak img-?.png
+based on rustyfiles by Özer Güzel	na podstawie rustyfiles, autor Özer Güzel
+different	inny
+only here	tylko tutaj
+{a} free of {b}	{a} wolne z {b}
+{} File	Plik {}
+{} items already exist here	Elementy już tu istniejące: {}
+“5 min ago” for a week, then the date	„5 min temu” przez tydzień, potem data

@@ -1,0 +1,442 @@
+/// What lies over the window: dragged items, menus, the list of tasks and the dialogs.
+namespace opah
+
+/// Puts something at a point of the window.
+@inline
+fn place_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box.fill()) { mut v =>
+        v.spacer("above", .Fill, .Fixed(y))
+        v.row("line", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.spacer("left", .Fixed(x), .Fixed(1.0))
+            body(mut v)
+        }
+    }
+}
+
+fn draw_dragged(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let .Some(d) = a.drag else { return }
+    if !d.moving { return }
+    let tag = a.tag_under(d.x, d.y)
+    let to = if tag is .Some(_) { Option<std.bytes.Bytes>.None } else { a.drop_folder(d.x, d.y) }
+    let good = to is .Some(_) || tag is .Some(_)
+    let where_to = if tag is .Some(k) { tr(TAG_NAMES[k]) } else if to is .Some(p) { if p.is_empty() { tr("Trash") } else { text_of(leaf_of(p)) } } else { "" }
+    let label = items_text(a.tab().picks)
+    place_at(mut v, "drag", std.num.min(d.x + 14.0, a.width - 260.0), std.num.min(d.y + 14.0, a.height - 40.0)) { mut v =>
+        let style = v.style(ui.Style { radius: 9.0, bg: .Some(if good { l.accent } else { l.card }), border_w: 1.0, border: .Some(l.border), pad: ui.Insets.xy(12.0, 7.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.35 })
+        let ink = if good { l.on_accent } else { l.text }
+        v.row("tag", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style }) { mut v =>
+            line_icon(mut v, "sign", .Files, 14.0, ink)
+            v.text("what", label, words(mut v, 12.5, ui.FACE_MEDIUM, ink))
+            if where_to != "" {
+                line_icon(mut v, "to", .ArrowRight, 13.0, ink)
+                v.text("where", where_to, words(mut v, 12.5, ui.FACE_MEDIUM, ink))
+            }
+        }
+    }
+}
+
+struct MenuItem { label: str, keys: str, line: Line, msg: Msg, group: u8, on: bool, tint: u32 }
+
+fn add_item(mut out: Vec<MenuItem>, label: str, keys: str, line: Line, act: Act, group: u8) needs { Words } { out.push(MenuItem { label: tr(label), keys: keys.clone(), line, msg: .Do { act }, group, on: false, tint: 0 }) }
+fn add_choice(mut out: Vec<MenuItem>, label: str, keys: str, line: Line, on: bool, move msg: Msg, group: u8) needs { Words } { out.push(MenuItem { label: tr(label), keys: keys.clone(), line, msg: move msg, group, on, tint: 0 }) }
+
+fn menu_items(a: App, m: Menu) -> Vec<MenuItem> needs { Words } {
+    let t: view Tab = a.tab()
+    let out: Vec<MenuItem> = []
+    let real = t.showing == .Folder || t.showing == .Found || t.showing == .Tagged
+    match m.kind {
+        .New => {
+            add_item(mut out, "New folder", "Ctrl+Shift+N", .FolderPlus, .NewFolder, 0)
+            add_item(mut out, "New text document", "", .FilePlus, .NewFile, 0)
+            add_item(mut out, "Connect to a server…", "", .Network, .Connect, 1)
+            add_item(mut out, "New tab", "Ctrl+T", .Plus, .NewTab, 2)
+        }
+        .Sort => {
+            for (key, label) in [(SortKey.Name, "Name"), (.Modified, "Date modified"), (.Created, "Date created"), (.Type, "Type"), (.Size, "Size")] { add_choice(mut out, label, "", if t.spec.key != key { .File } else if t.spec.descending { .ChevronDown } else { .ChevronUp }, t.spec.key == key, .SortBy { key }, 0) }
+        }
+        .View => {
+            add_choice(mut out, "Details", "Ctrl+1", .List, !t.grid, .Do { act: .Details }, 0)
+            add_choice(mut out, "Grid", "Ctrl+2", .LayoutGrid, t.grid, .Do { act: .Grid }, 0)
+            if t.grid {
+                add_item(mut out, "Zoom in", "Ctrl++", .ZoomIn, .Larger, 1)
+                add_item(mut out, "Zoom out", "Ctrl+-", .ZoomOut, .Smaller, 1)
+            }
+            add_choice(mut out, "Dual pane", "F3", .Columns, a.panes.len() == 2, .Do { act: .Dual }, 2)
+            add_choice(mut out, "Preview pane", "F4", .PanelRight, a.settings.preview, .Do { act: .Preview }, 2)
+            add_choice(mut out, "Sidebar", "Ctrl+B", .PanelLeft, a.settings.side, .Do { act: .Side }, 2)
+            add_choice(mut out, "Show hidden items", "Ctrl+H", .Eye, a.settings.hidden, .Do { act: .Hidden }, 3)
+            add_choice(mut out, "Dates as time passed", "", .Clock, a.settings.relative, .Do { act: .Relative }, 3)
+            add_item(mut out, "Light / dark theme", "", if a.look().dark { .Sun } else { .Moon }, .Theme, 3)
+        }
+        .Tag => {
+            let paths = t.picked_paths()
+            for k in 0..TAG_NAMES.len() {
+                let all = paths.len() > 0
+                for p in paths { if a.tags.bits(p) >> k.to_u32() & 1 == 0 { all = false } }
+                out.push(MenuItem { label: tr(TAG_NAMES[k]), keys: "", line: .Tag, msg: .Tag { colour: k }, group: 0, on: all, tint: TAG_COLOURS[k] })
+            }
+        }
+        .Convert => {
+            let paths = t.picked_paths()
+            if t.showing == .Folder || t.showing == .Found { for to in conversions_of_all(paths) { out.push(MenuItem { label: std.text.upper(to), keys: "", line: .ArrowLeftRight, msg: .Convert { to: to.clone() }, group: 0, on: false, tint: 0 }) } }
+            if out.is_empty() { add_item(mut out, "Nothing to convert to: select pictures, films, songs or documents", "", .Info, .Escape, 0) }
+        }
+        .More => {
+            add_item(mut out, "Select all", "Ctrl+A", .SquareCheck, .PickAll, 0)
+            add_item(mut out, "Invert selection", "Ctrl+I", .ArrowLeftRight, .PickOthers, 0)
+            if real && t.picks > 0 { add_item(mut out, "Create archive…", "", .Archive, .Pack, 1) }
+            if a.panes.len() == 2 && t.picks > 0 {
+                add_item(mut out, "Copy to other pane", "F6", .ArrowRight, .CopyAcross, 1)
+                add_item(mut out, "Move to other pane", "Shift+F6", .ArrowRight, .MoveAcross, 1)
+            }
+            add_choice(mut out, "Compare folders", "Ctrl+K", .GitCompare, a.comparing, .Do { act: .Compare }, 2)
+            add_item(mut out, "Compare folders by content", "", .GitCompare, .CompareDeep, 2)
+            if a.comparing { add_item(mut out, "Select what differs", "", .SquareCheck, .PickDifferent, 2) }
+            add_item(mut out, "Calculate folder sizes", "", .ChartPie, .FolderSizes, 3)
+            add_item(mut out, "Disk usage", "", .ChartPie, .Sizes, 3)
+            add_item(mut out, "Find duplicate files", "", .Files, .Doubles, 3)
+            add_item(mut out, "Undo", "Ctrl+Z", .Undo, .Undo, 4)
+            add_item(mut out, "All commands…", "Ctrl+P", .Command, .Palette, 4)
+        }
+        .Place => {
+            let p: view Place = a.places[m.place]
+            out.push(MenuItem { label: tr("Open"), keys: "", line: .FolderOpen, msg: .Place { at: m.place }, group: 0, on: false, tint: 0 })
+            if p.group == .Pinned || p.group == .Network && is_remote(p.path) { add_item(mut out, if p.group == .Network { "Remove" } else { "Unpin from sidebar" }, "", .Pin, .Unpin, 1) }
+            if p.group == .Drives && p.line == .Usb || p.group == .Network && !is_remote(p.path) { add_item(mut out, "Eject", "", .ArrowUp, .Eject, 1) }
+            if p.group == .Bin { add_item(mut out, "Empty the trash…", "", .Trash, .EmptyTrash, 1) }
+        }
+        .Context => context_items(a, t, real, m, mut out)
+    }
+    out
+}
+
+/// The menu of the right button on files.
+fn context_items(a: App, t: Tab, real: bool, m: Menu, mut out: Vec<MenuItem>) needs { Words } {
+    if t.showing == .Trash {
+        if t.picks > 0 {
+            add_item(mut out, "Restore", "", .RotateCcw, .Restore, 0)
+            add_item(mut out, "Delete permanently…", "Shift+Del", .Trash, .Delete, 0)
+        }
+        add_item(mut out, "Empty the trash…", "", .Trash, .EmptyTrash, 1)
+        return
+    }
+    let one = t.single()
+    if t.picks > 0 {
+        if t.picks == 1 { add_item(mut out, "Open", "Enter", .FolderOpen, .Open, 0) }
+        let folder = false
+        let archive = false
+        if one is .Some(i) {
+            folder = t.list.entries[i].is_dir()
+            archive = archive_kind(t.list.raw(i)) is .Some(_)
+        }
+        if folder || archive { add_item(mut out, if a.desk { "Open file location" } else { "Open in new tab" }, "", .Plus, .OpenTab, 0) }
+        if t.showing == .Found || t.showing == .Tagged { add_item(mut out, "Open file location", "", .FolderOpen, .OpenLocation, 0) }
+        if real { add_item(mut out, "Cut", "Ctrl+X", .Scissors, .Cut, 1) }
+        add_item(mut out, "Copy", "Ctrl+C", .Copy, .Copy, 1)
+        add_item(mut out, "Copy path", "Ctrl+Shift+C", .Link, .CopyPath, 1)
+        if t.showing == .Folder { add_item(mut out, "Duplicate", "Ctrl+D", .Files, .Duplicate, 1) }
+        if t.showing == .Folder || t.showing == .Remote && t.picks == 1 { add_item(mut out, if t.picks > 1 { "Bulk rename…" } else { "Rename" }, "F2", .TextCursorInput, .Rename, 2) }
+        if real && archive || t.showing == .Archive { add_item(mut out, "Extract here", "", .FolderOpen, .Extract, 2) }
+        if t.showing == .Folder { add_item(mut out, "Create archive…", "", .Archive, .Pack, 2) }
+        if real && !conversions_of_all(t.picked_paths()).is_empty() { out.push(MenuItem { label: tr("Convert to…"), keys: "", line: .ArrowLeftRight, msg: .Menu { kind: .Convert, x: m.x, y: m.y, place: 0 }, group: 2, on: false, tint: 0 }) }
+        if folder && !a.desk { add_item(mut out, "Pin to sidebar", "", .Pin, .Pin, 2) }
+        if t.showing != .Archive {
+            if real { add_item(mut out, "Move to the trash", "Del", .Trash, .Trash, 3) }
+            add_item(mut out, "Delete permanently…", "Shift+Del", .Trash, .Delete, 3)
+        }
+        return
+    }
+    if a.desk { return desk_items(a, t, m, mut out) }
+    if t.showing == .Folder || t.showing == .Remote {
+        add_item(mut out, "New folder", "Ctrl+Shift+N", .FolderPlus, .NewFolder, 0)
+        if t.showing == .Folder { add_item(mut out, "New text document", "", .FilePlus, .NewFile, 0) }
+        if a.clip.paths.len() > 0 { add_item(mut out, "Paste", "Ctrl+V", .ClipboardPaste, .Paste, 0) }
+    }
+    if t.showing == .Folder {
+        add_item(mut out, "Open in terminal", "", .SquareTerminal, .Terminal, 1)
+        add_item(mut out, "Pin to sidebar", "", .Pin, .Pin, 1)
+    }
+    if t.showing == .Archive { add_item(mut out, "Extract", "", .FolderOpen, .Extract, 1) }
+    add_item(mut out, "Select all", "Ctrl+A", .SquareCheck, .PickAll, 2)
+    add_choice(mut out, "Show hidden items", "Ctrl+H", .Eye, a.settings.hidden, .Do { act: .Hidden }, 2)
+    if a.undo.len() > 0 { add_item(mut out, "Undo", "Ctrl+Z", .Undo, .Undo, 2) }
+    add_item(mut out, "Calculate folder sizes", "", .ChartPie, .FolderSizes, 3)
+    add_item(mut out, "Disk usage", "", .ChartPie, .Sizes, 3)
+}
+
+fn card_over(mut v: ui.View<Msg>, l: Look, radius: f32, pad: f32) -> ui.StyleId {
+    v.style(ui.Style { radius, bg: .Some(l.card), border_w: 1.0, border: .Some(l.border), pad: ui.Insets.all(pad), shadow_blur: 28.0, shadow_dy: 9.0, shadow_alpha: 0.42, fade_enter: true, enter_dy: 6.0 })
+}
+
+fn draw_menu(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let .Some(m) = a.menu else { return }
+    let items = menu_items(a, m)
+    // (files that are picked get their tags right in the menu)
+    let dots = m.kind == .Context && a.tab().picks > 0 && (a.tab().showing == .Folder || a.tab().showing == .Found || a.tab().showing == .Tagged)
+    let h: f32 = if dots { 50.0 } else { 12.0 }
+    let w: f32 = 216.0
+    for i in 0..items.len() {
+        h += 30.0 + (if i > 0 && items[i].group != items[i - 1].group { 9.0 } else { 0.0 })
+        w = std.num.max(w, v.measure_text(items[i].label, ui.Font.sized(13.0, ui.FACE_REGULAR)) + (if items[i].keys == "" { 0.0 } else { items[i].keys.len().to_f32() * 6.6 + 18.0 }) + (if items[i].on { 24.0 } else { 0.0 }) + 64.0)
+    }
+    v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Do { act: .Escape })
+        place_at(mut v, "at", std.num.max(0.0f32, std.num.min(m.x, a.width - w - 10.0)), std.num.max(0.0f32, std.num.min(m.y, a.height - h - 10.0))) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(w), h: .Hug, style: card_over(mut v, l, 10.0, 6.0) }) { mut v =>
+                if dots {
+                    v.row("dots", ui.Box { h: .Fixed(32.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                        let paths = a.tab().picked_paths()
+                        for k in 0..TAG_NAMES.len() {
+                            let all = true
+                            for p in paths { if a.tags.bits(p) >> k.to_u32() & 1 == 0 { all = false } }
+                            let ink = ui.Color.from_rgb(TAG_COLOURS[k], 1.0)
+                            v.stack(TAG_NAMES[k], ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut v =>
+                                v.button_box("hit", "", .Fill, .Fill, v.style(ui.Style { radius: 10.0, bg: .Some(ink), hover_opacity: .Some(0.75) }), .Tag { colour: k })
+                                v.describe(0, tr(TAG_NAMES[k]))
+                                if all { v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", .Check, 12.0, ui.Color.from_rgb(0x141414, 1.0)) } }
+                            }
+                        }
+                    }
+                    v.spacer("dots-gap", .Fill, .Fixed(2.0))
+                    thin_line(mut v, l, "dots-line")
+                    v.spacer("dots-gap2", .Fill, .Fixed(3.0))
+                }
+                for i in 0..items.len() {
+                    if i > 0 && items[i].group != items[i - 1].group { v.col("line$i", ui.Box { h: .Fixed(9.0), justify: .Center }) { mut v => thin_line(mut v, l, "line") } }
+                    let row = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.press), pressed_bg: .Some(l.pick) })
+                    v.stack_ix(i, ui.Box { h: .Fixed(30.0) }) { mut v =>
+                        v.button_box("hit", "", .Fill, .Fill, row, items[i].msg.clone())
+                        v.describe(0, items[i].label)
+                        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 11.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                            line_icon(mut v, "sign", items[i].line, 15.0, if items[i].tint != 0 { ui.Color.from_rgb(items[i].tint, 1.0) } else if items[i].on { l.accent } else { l.dim })
+                            v.text_box("label", items[i].label, .Fill, .Hug, words(mut v, 13.0, ui.FACE_REGULAR, l.text))
+                            if items[i].on { line_icon(mut v, "on", .Check, 13.0, l.accent) }
+                            if items[i].keys != "" { v.text("keys", items[i].keys, words(mut v, 11.0, ui.FACE_REGULAR, l.faint)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { .. } => .Send(.Do { act: .Escape })
+        .Wheel { .. } => .Take
+        _ => .Pass
+    } }
+}
+
+/// What runs, and what is finished.
+fn draw_tasks(a: App, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let w: f32 = 380.0
+    place_at(mut v, "tasks", a.width - w - 10.0, TITLE_H + NAV_H - 2.0) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(w), h: .Hug, gap: 10.0, style: card_over(mut v, l, 12.0, 14.0) }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                v.text("title", tr("Status Center"), words(mut v, 14.0, ui.FACE_SEMIBOLD, l.text))
+                v.spacer("rest", .Fill, .Fill)
+                if !a.past.is_empty() { small_tool(mut v, l, "clear", .ListFilter, tr("Clear completed"), 26.0, 14.0, .Do { act: .ClearTasks }) }
+                small_tool(mut v, l, "shut", .X, tr("Close"), 26.0, 14.0, .Do { act: .Tasks })
+            }
+            if a.running > 0 {
+                let (part, count) = a.progress()
+                v.col("now", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: ui.Insets.all(11.0), style: v.style(ui.Style { radius: 9.0, bg: .Some(l.hover) }) }) { mut v =>
+                    v.row("what", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
+                        v.text("busy", a.busy, words(mut v, 13.0, ui.FACE_MEDIUM, l.text))
+                        v.spacer("rest", .Fill, .Fill)
+                        v.text("part", "${whole(part * 100.0)}%", words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+                        small_tool(mut v, l, "stop", .X, tr("Cancel"), 24.0, 13.0, .Do { act: .Cancel })
+                    }
+                    meter(mut v, l, "bar", w - 50.0, 5.0, part, l.accent)
+                    v.text("count", if a.running > 1 { "$count · +${a.running - 1}" } else { count }, words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+                }
+            }
+            if a.running == 0 && a.past.is_empty() { v.text("none", tr("No ongoing file operations"), words(mut v, 12.5, ui.FACE_REGULAR, l.dim)) }
+            for k in 0..std.num.min(a.past.len(), 8) {
+                let p: view Past = a.past[a.past.len() - 1 - k]
+                v.row_ix(k, ui.Box { h: .Hug, gap: 9.0 }) { mut v =>
+                    line_icon(mut v, "sign", if p.bad { .CircleAlert } else { .CircleCheck }, 15.0, if p.bad { l.bad } else { l.accent })
+                    v.text_box("text", p.text, .Fill, .Hug, words(mut v, 12.5, ui.FACE_REGULAR, l.text))
+                    v.text("when", when_text(a, p.at_ms), words(mut v, 11.0, ui.FACE_REGULAR, l.faint))
+                }
+            }
+        }
+    }
+}
+
+const WAYS: [str; 6] = ["Pattern", "Find and replace", "Regex", "lowercase", "UPPERCASE", "Title Case"]
+
+fn head_line(mut v: ui.View<Msg>, l: Look, icon: Line, text: str) {
+    v.row("title", ui.Box { h: .Hug, gap: 11.0, align: .Center }) { mut v =>
+        line_icon(mut v, "sign", icon, 19.0, l.accent)
+        v.text_box("text", text, .Fill, .Hug, words(mut v, 15.5, ui.FACE_SEMIBOLD, l.text))
+    }
+}
+
+fn typed_field(a: App, l: Look, mut v: ui.View<Msg>, label: str) {
+    v.field("typed", label, a.typed, ui.FieldSpec { h: .Fixed(34.0), style: field_style(mut v, l, a.typed == "") }, |move s| Msg.Type { text: s })
+    v.on_key(.Enter, ui.Mods {}, .Yes)
+}
+
+fn secret_field(a: App, l: Look, mut v: ui.View<Msg>, label: str) {
+    v.field("typed3", label, veiled(a.typed3), ui.FieldSpec { h: .Fixed(34.0), style: field_style(mut v, l, a.typed3 == "") }, |move s| Msg.Type3 { text: s })
+    v.on_key(.Enter, ui.Mods {}, .Yes)
+}
+
+fn draw_dialog(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    if a.dialog is .None { return }
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, if l.dark { 0.5 } else { 0.28 })), fade_enter: true })
+    let wide = a.dialog is .RenameMany || a.dialog is .Report { .. }
+    let high = a.dialog is .Palette
+    v.col("ask", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if high { .Start } else { .Center }, style: shade }) { mut v =>
+        if high { v.spacer("above", .Fill, .Fixed(std.num.max(a.height * 0.14, 40.0))) }
+        v.key(.Enter, ui.Mods {}, if a.dialog is .Report { .. } { .No } else { .Yes })
+        v.key(.Escape, ui.Mods {}, .No)
+        v.col("card", ui.Box { w: .Fixed(if wide { 700.0 } else if high { 560.0 } else { 440.0 }), h: .Hug, gap: if high { 8.0 } else { 13.0 }, style: card_over(mut v, l, 14.0, if high { 10.0 } else { 20.0 }) }) { mut v =>
+            let body = words(mut v, 13.0, ui.FACE_REGULAR, l.dim)
+            match a.dialog {
+                .None => {}
+                .Rename { old } => {
+                    head_line(mut v, l, .TextCursorInput, tr("Rename"))
+                    v.text_box("old", old, .Fill, .Hug, body)
+                    typed_field(a, l, mut v, tr("New name"))
+                    buttons(mut v, l, tr("Rename"), false)
+                }
+                .NewFolder => {
+                    head_line(mut v, l, .FolderPlus, tr("New folder"))
+                    typed_field(a, l, mut v, tr("Name"))
+                    buttons(mut v, l, tr("Create"), false)
+                }
+                .NewFile => {
+                    head_line(mut v, l, .FilePlus, tr("New text document"))
+                    typed_field(a, l, mut v, tr("Name"))
+                    buttons(mut v, l, tr("Create"), false)
+                }
+                .Search => {
+                    head_line(mut v, l, .Search, tr("Search in subfolders"))
+                    v.text_box("how", tr("Words, *.pdf, ext:jpg,png or a pattern like img-?.png"), .Fill, .Hug, body)
+                    typed_field(a, l, mut v, tr("Text to find"))
+                    buttons(mut v, l, tr("Search"), false)
+                }
+                .Delete { paths } => {
+                    head_line(mut v, l, .Trash, if paths.is_empty() { tr("Empty the trash?") } else { "${tr("Delete permanently?")} ${items_text(a.tab().picks)}" })
+                    v.text_box("why", tr("This cannot be undone."), .Fill, .Hug, body)
+                    buttons(mut v, l, if paths.is_empty() { tr("Empty the trash") } else { tr("Delete") }, true)
+                }
+                .Taken { kind: _, paths: _, folder, count } => {
+                    head_line(mut v, l, .Files, tr_with("{} items already exist here", "$count"))
+                    v.text_box("why", "${tr("Destination:")} ${text_of(folder)}. ${tr("Folders with the same name are joined. What should happen to the files?")}", .Fill, .Hug, body)
+                    v.row("ways", ui.Box { h: .Fixed(32.0), gap: 8.0, justify: .End }) { mut v =>
+                        word_button(mut v, l, "no", tr("Cancel"), false, .No)
+                        word_button(mut v, l, "skip", tr("Skip"), false, .Answer { how: .Skip })
+                        word_button(mut v, l, "over", tr("Replace"), false, .Answer { how: .Replace })
+                        word_button(mut v, l, "both", tr("Keep both"), true, .Answer { how: .KeepBoth })
+                    }
+                }
+                .Report { title: head, lines } => {
+                    head_line(mut v, l, .ChartPie, head)
+                    let mono = words(mut v, 12.0, ui.FACE_MONO, l.text)
+                    v.scroll("lines", ui.Box { w: .Fill, h: .Fixed(std.num.min(lines.len().to_f32() * 19.0 + 4.0, a.height - 220.0)) }) { mut v =>
+                        for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed(19.0) }) { mut v => v.text_box("t", ui.tokens.fit(lines[i], 80, .Middle), .Fill, .Hug, mono) } }
+                    }
+                    v.row("ways", ui.Box { h: .Fixed(32.0), justify: .End }) { mut v => word_button(mut v, l, "no", tr("Close"), true, .No) }
+                }
+                .Password { path } => {
+                    head_line(mut v, l, .Lock, tr("Password"))
+                    v.text_box("what", text_of(path), .Fill, .Hug, body)
+                    if a.locked == 3 {
+                        v.field("typed2", tr("User name"), a.typed2, ui.FieldSpec { h: .Fixed(34.0), style: field_style(mut v, l, a.typed2 == "") }, |move s| Msg.Type2 { text: s })
+                        v.on_key(.Enter, ui.Mods {}, .Yes)
+                    }
+                    secret_field(a, l, mut v, tr("Password"))
+                    buttons(mut v, l, tr("Open"), false)
+                }
+                .Connect => {
+                    head_line(mut v, l, .Network, tr("Connect to a server"))
+                    v.text_box("how", "sftp://me@host/folder   smb://nas/films   ftp://host   davs://host/dav", .Fill, .Hug, body)
+                    typed_field(a, l, mut v, tr("Address"))
+                    secret_field(a, l, mut v, tr("Password (empty: SSH key or guest)"))
+                    buttons(mut v, l, tr("Connect"), false)
+                }
+                .Pack => {
+                    head_line(mut v, l, .Archive, "${tr("Create archive")} · ${items_text(a.tab().picks)}")
+                    typed_field(a, l, mut v, tr("Archive name"))
+                    v.row("kinds", ui.Box { h: .Fixed(30.0), gap: 5.0 }) { mut v => for i in 0..PACK_KINDS.len() { pill(mut v, l, PACK_KINDS[i], a.way.to_u64() == i, i.to_u8()) } }
+                    if a.way < 2 { secret_field(a, l, mut v, tr("Password (optional, AES-256)")) }
+                    buttons(mut v, l, tr("Create"), false)
+                }
+                .Palette => draw_palette(a, l, mut v)
+                .RenameMany => {
+                    head_line(mut v, l, .TextCursorInput, "${tr("Bulk rename")} · ${items_text(a.renames.len())}")
+                    v.row("kinds", ui.Box { h: .Fixed(30.0), gap: 5.0 }) { mut v => for i in 0..WAYS.len() { pill(mut v, l, tr(WAYS[i]), a.way.to_u64() == i, i.to_u8()) } }
+                    if a.way < 3 { typed_field(a, l, mut v, if a.way == 0 { "{name} {n} {n:03} {ext} {date}" } else { tr("Find") }) }
+                    if a.way == 1 || a.way == 2 {
+                        v.field("typed2", tr("Replace with"), a.typed2, ui.FieldSpec { h: .Fixed(34.0), style: field_style(mut v, l, a.typed2 == "") }, |move s| Msg.Type2 { text: s })
+                        v.on_key(.Enter, ui.Mods {}, .Yes)
+                    }
+                    v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                        let shown = std.num.min(a.names.len(), 10)
+                        for i in 0..shown {
+                            v.row_ix(i, ui.Box { h: .Fixed(21.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.text_box("old", cut_to(mut v, a.renames[i].name, 12.0, ui.FACE_REGULAR, 270.0), .Fixed(278.0), .Hug, words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+                                line_icon(mut v, "to", .ArrowRight, 12.0, l.faint)
+                                let (text, ink) = match a.names[i] { .Is { name } => (name.clone(), l.text), .Bad { fault } => (tr(fault.text()), l.bad) }
+                                v.text_box("new", cut_to(mut v, text, 12.0, ui.FACE_REGULAR, 280.0), .Fill, .Hug, words(mut v, 12.0, ui.FACE_REGULAR, ink))
+                            }
+                        }
+                        if a.names.len() > shown { v.text("more", "+ ${a.names.len() - shown}", words(mut v, 12.0, ui.FACE_REGULAR, l.dim)) }
+                    }
+                    buttons(mut v, l, tr("Rename"), false)
+                }
+            }
+            // (a failed answer leaves the dialog open: say why inside it)
+            if a.note != "" && a.note_bad { v.text_box("fault", a.note, .Fill, .Hug, words(mut v, 12.0, ui.FACE_REGULAR, l.bad)) }
+        }
+    }
+    v.on_input { move e => match e.kind { .Down { .. } => if high { .Send(.No) } else { .Take }, .Wheel { .. } => .Take, _ => .Pass } }
+}
+
+/// One of a few answers side by side.
+fn pill(mut v: ui.View<Msg>, l: Look, label: str, on: bool, to: u8) {
+    let style = v.style(ui.Style { radius: 7.0, bg: .Some(if on { l.accent } else { l.hover }), hover_bg: .Some(if on { l.accent } else { l.press }), color: .Some(if on { l.on_accent } else { l.text }), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(11.0, 4.0) })
+    v.button_box("pill$to", label, .Hug, .Fill, style, .Way { to })
+}
+
+fn buttons(mut v: ui.View<Msg>, l: Look, yes: str, danger: bool) needs { Words } {
+    v.row("ways", ui.Box { h: .Fixed(32.0), gap: 8.0, justify: .End }) { mut v =>
+        word_button(mut v, l, "no", tr("Cancel"), false, .No)
+        if danger {
+            let style = v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.from_rgb(0xC42B1C, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0xA92417, 1.0)), color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(14.0, 5.0) })
+            v.button_box("yes", yes, .Hug, .Fixed(32.0), style, .Yes)
+        } else { word_button(mut v, l, "yes", yes, true, .Yes) }
+    }
+}
+
+const PALETTE_ROWS: u64 = 9
+
+/// All commands and places, narrowed by what is typed.
+fn draw_palette(a: App, l: Look, mut v: ui.View<Msg>) needs { Words } {
+    let found = a.palette_items()
+    let at = if found.is_empty() { 0 } else { std.num.min(a.choice, found.len() - 1) }
+    v.field("typed", tr("Command or place"), a.typed, ui.FieldSpec { h: .Fixed(38.0), style: v.style(ui.Style { radius: 8.0, color: .Some(l.text), caret_ink: .Some(l.accent), font: ui.Font.sized(15.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 6.0) }) }, |move s| Msg.Type { text: s })
+    v.on_key(.Enter, ui.Mods {}, .Yes)
+    v.on_key(.Down, ui.Mods {}, .Point { at: at + 1 })
+    v.on_key(.Up, ui.Mods {}, .Point { at: std.num.max(at, 1) - 1 })
+    thin_line(mut v, l, "line")
+    let first = if at >= PALETTE_ROWS { at + 1 - PALETTE_ROWS } else { 0 }
+    v.col("rows", ui.Box { h: .Hug }) { mut v =>
+        for i in first..std.num.min(first + PALETTE_ROWS, found.len()) {
+            let on = i == at
+            let style = v.style(ui.Style { radius: 7.0, bg: .Some(if on { l.press } else { ui.Color.clear() }), hover_bg: .Some(l.hover), pressed_bg: .Some(l.press) })
+            v.stack_ix(i - first, ui.Box { h: .Fixed(36.0) }) { mut v =>
+                v.button_box("hit", "", .Fill, .Fill, style, .Choose { at: i })
+                v.describe(0, found[i].label)
+                v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 12.0, pad: insets(0.0, 0.0, 12.0, 0.0) }) { mut v =>
+                    v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(20.0), style: v.style(ui.Style { radius: 1.5, bg: .Some(if on { l.accent } else { ui.Color.clear() }) }) })
+                    line_icon(mut v, "sign", found[i].line, 16.0, if on { l.accent } else { l.dim })
+                    v.text_box("label", found[i].label, .Fill, .Hug, words(mut v, 13.5, ui.FACE_REGULAR, l.text))
+                    v.text("keys", found[i].keys, words(mut v, 11.5, ui.FACE_REGULAR, l.faint))
+                }
+            }
+        }
+        if found.is_empty() { v.row("none", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => v.text("t", tr("No matching commands"), words(mut v, 13.0, ui.FACE_REGULAR, l.dim)) } }
+    }
+}

@@ -1,0 +1,153 @@
+1 item	1 elemento
+1 item selected	1 elemento seleccionado
+A folder cannot go into itself	Una carpeta no cabe dentro de sí misma
+A name cannot be empty	El nombre no puede estar vacío
+A name cannot end with a dot or a space	Un nombre no puede acabar en punto ni en espacio
+All commands…	Todos los comandos…
+An item is no longer there	Un elemento ya no está ahí
+Another item gets the same name	Otro elemento recibe el mismo nombre
+Aperture	Apertura
+Ask before anything is deleted permanently	Pregunta antes de eliminar algo para siempre
+Bit rate	Tasa de bits
+Black	Negro
+Blood	Sangre
+Command or place	Comando o lugar
+Compare folders	Comparar carpetas
+Compare folders by content	Comparar carpetas por contenido
+Compared	Comparación terminada
+Comparing files	Comparando archivos
+Compressing	Comprimiendo
+Connect to a server	Conectar a un servidor
+Connect to a server…	Conectar a un servidor…
+Connecting…	Conectando…
+Convert to	Convertir a
+Convert to…	Convertir a…
+Converted	Convertido
+Converting	Convirtiendo
+Copied	Copiado
+Copy the items to this computer first	Copia antes los elementos a este equipo
+Could not be started	No se pudo iniciar
+Creating	Creando
+Dates as time passed	Fechas como tiempo transcurrido
+Delete permanently…	Eliminar para siempre…
+Delete permanently?	¿Eliminar para siempre?
+Deleting	Eliminando
+Duplicate files	Archivos duplicados
+Empty the trash	Vaciar la papelera
+Empty the trash?	¿Vaciar la papelera?
+Empty the trash…	Vaciar la papelera…
+Emptying the trash	Vaciando la papelera
+Encrypted	Cifrado
+Exposure	Exposición
+Extracted	Extraído
+Extracting	Extrayendo
+Files whose name starts with a dot	Archivos cuyo nombre empieza por un punto
+Find duplicate files	Buscar archivos duplicados
+Focal length	Distancia focal
+Genre	Género
+In the grid; Ctrl and the wheel change it too	En la cuadrícula; Ctrl y la rueda también lo cambian
+It can be taken out now	Ya se puede extraer
+It is not there	No está ahí
+Items cannot be taken out of an archive	No se pueden quitar elementos de un archivo comprimido
+Items cannot go into an archive: pack them anew	No se pueden añadir elementos a un archivo comprimido: comprímelos de nuevo
+Maximize	Maximizar
+Minimize	Minimizar
+Move to the trash	Mover a la papelera
+Moved	Movido
+Moved to the trash	Movido a la papelera
+Moving to the trash	Moviendo a la papelera
+New tabs show pictures in place of rows	Las pestañas nuevas muestran imágenes en lugar de filas
+No differences	Sin diferencias
+No item has this tag yet	Ningún elemento tiene aún esta etiqueta
+No terminal is installed	No hay ningún terminal instalado
+Nothing to convert to: select pictures, films, songs or documents	Nada que convertir: selecciona imágenes, vídeos, canciones o documentos
+Open folders as a grid	Abrir carpetas en cuadrícula
+Page size	Página
+Password (empty: SSH key or guest)	Contraseña (vacía: clave SSH o invitado)
+Password (optional, AES-256)	Contraseña (opcional, AES-256)
+Permission denied	Permiso denegado
+Pictures, films, songs, documents and fonts show what is in them	Imágenes, vídeos, canciones, documentos y fuentes muestran su contenido
+Pink	Rosa
+Pinned folders, drives, servers and tags	Carpetas ancladas, unidades, servidores y etiquetas
+Regex	Expresión regular
+Renaming	Cambiando el nombre
+Restored	Restaurado
+Restoring	Restaurando
+Searching	Buscando
+Select what differs	Seleccionar lo que difiere
+Space taken by the copies: {}	Espacio que ocupan las copias: {}
+Stopped	Detenido
+System follows the desktop, Black is for OLED screens	Sistema sigue al escritorio; Negro es para pantallas OLED
+Taken	Fecha de captura
+Taken back	Deshecho
+Teal	Verde azulado
+The archive is damaged or of an unknown kind	El archivo está dañado o es de un tipo desconocido
+The archive is too large	El archivo es demasiado grande
+The archive names a path outside its folder	El archivo nombra una ruta fuera de su carpeta
+The archive needs a password	El archivo necesita una contraseña
+The connection was lost	Se perdió la conexión
+The file cannot be read	No se puede leer el archivo
+The folder has another item with this name	La carpeta tiene otro elemento con este nombre
+The name is taken	El nombre ya existe
+The other machine wants a password or a key	El otro equipo pide una contraseña o una clave
+The other side answered something else	El otro equipo respondió otra cosa
+The other side refused	El otro equipo lo rechazó
+The other side speaks no SFTP	El otro equipo no habla SFTP
+The pane on the right with the picture and the facts of the selected file	El panel derecho con la imagen y los datos del archivo seleccionado
+The password is wrong	La contraseña es incorrecta
+The trash is empty	La papelera está vacía
+There is nothing to undo	No hay nada que deshacer
+These items are in the trash; Shift+Delete deletes them permanently	Estos elementos están en la papelera; Mayús+Supr los elimina para siempre
+These items cannot go to the trash	Estos elementos no pueden ir a la papelera
+This file cannot be shown	Este archivo no se puede mostrar
+This is no address	Esto no es una dirección
+This is no address of a server	Esto no es la dirección de un servidor
+This is not a regular expression	Esto no es una expresión regular
+Trash	Papelera
+Trash emptied	Papelera vaciada
+Undoing the copy	Deshaciendo la copia
+Undoing the move	Deshaciendo el movimiento
+Undoing the rename	Deshaciendo el cambio de nombre
+Undoing the trash	Sacando de la papelera
+Unpacked size	Tamaño descomprimido
+Used for selection, icons and buttons	Para la selección, los iconos y los botones
+User name	Usuario
+Video	Vídeo
+Windows keeps this name for a device	Windows reserva este nombre para un dispositivo
+Words, *.pdf, ext:jpg,png or a pattern like img-?.png	Palabras, *.pdf, ext:jpg,png o un patrón como img-?.png
+different	distinto
+only here	solo aquí
+newer	más nuevo
+older	más antiguo
+free	libres
+{a} free of {b}	{a} libres de {b}
+{} File	Archivo {}
+{} items already exist here	{} elementos ya existen aquí
+“5 min ago” for a week, then the date	«Hace 5 min» durante una semana, después la fecha
+ready to copy, paste them with Ctrl+V	listo para copiar, pega con Ctrl+V
+ready to move, paste them with Ctrl+V	listo para mover, pega con Ctrl+V
+based on rustyfiles by Özer Güzel	basado en rustyfiles de Özer Güzel
+Status Center	Centro de estado
+Sound	Sonido
+Computer	Equipo
+Convert	Convertir
+Address	Dirección
+Bulk rename…	Cambio de nombre masivo…
+Folders with the same name are joined. What should happen to the files?	Las carpetas con el mismo nombre se unen. ¿Qué hacer con los archivos?
+Loading…	Cargando…
+Measuring…	Midiendo…
+Opening…	Abriendo…
+Empty	Vacío
+Use system setting	Del sistema
+Create archive…	Comprimir…
+Create archive	Comprimir
+Create an archive	Comprimir
+The sound could not be played	No se ha podido reproducir el sonido
+Pause	Pausar
+Close the dock	Cerrar el dock
+Close the desktop	Cerrar el escritorio
+Control center	Centro de control
+Ethernet	Ethernet
+Bluetooth	Bluetooth
+Right-click an app to pin it	Clic derecho en una aplicación para anclarla
+Search apps, files and the web	Buscar aplicaciones, archivos y en la web

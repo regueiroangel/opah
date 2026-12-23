@@ -1,0 +1,43 @@
+[Desktop Entry]
+Type=Application
+Name=Opah
+GenericName=File Manager
+GenericName[de]=Dateiverwaltung
+GenericName[es]=Gestor de archivos
+GenericName[fr]=Gestionnaire de fichiers
+GenericName[it]=Gestore di file
+GenericName[ja]=ファイルマネージャー
+GenericName[ko]=파일 관리자
+GenericName[nl]=Bestandsbeheerder
+GenericName[pl]=Menedżer plików
+GenericName[pt]=Gestor de ficheiros
+GenericName[pt_BR]=Gerenciador de arquivos
+GenericName[ru]=Файловый менеджер
+GenericName[tr]=Dosya yöneticisi
+GenericName[zh_CN]=文件管理器
+Comment=Browse, preview, convert and order your files
+Comment[es]=Explora, previsualiza, convierte y ordena tus archivos
+Exec=opah %u
+Icon=opah
+Terminal=false
+StartupNotify=false
+StartupWMClass=opah
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;x-scheme-handler/sftp;
+Keywords=folder;files;explorer;disk;tags;archive;sftp;
+Actions=home;trash;settings;
+
+[Desktop Action home]
+Name=Home
+Name[es]=Inicio
+Exec=opah home:
+
+[Desktop Action trash]
+Name=Trash
+Name[es]=Papelera
+Exec=opah trash:
+
+[Desktop Action settings]
+Name=Settings
+Name[es]=Configuración
+Exec=opah settings:

@@ -1,0 +1,106 @@
+A folder cannot go into itself	Папку нельзя поместить в саму себя
+A name cannot end with a dot or a space	Имя не может заканчиваться точкой или пробелом
+All commands…	Все команды…
+An item is no longer there	Элемента больше нет
+Another item gets the same name	Другой элемент получает то же имя
+Aperture	Диафрагма
+Ask before anything is deleted permanently	Спрашивать перед окончательным удалением
+Bit rate	Битрейт
+Blood	Кровь
+Bluetooth	Bluetooth
+Close the desktop	Закрыть рабочий стол
+Close the dock	Закрыть док
+Command or place	Команда или место
+Compare folders	Сравнить папки
+Compare folders by content	Сравнить папки по содержимому
+Compared	Сравнено
+Comparing files	Сравнение файлов
+Connect to a server	Подключиться к серверу
+Connect to a server…	Подключиться к серверу…
+Control center	Центр управления
+Convert to	Преобразовать в
+Convert to…	Преобразовать в…
+Converted	Преобразовано
+Converting	Преобразование
+Copied	Скопировано
+Copy the items to this computer first	Сначала скопируйте элементы на этот компьютер
+Creating	Создание
+Dates as time passed	Даты как прошедшее время
+Duplicate files	Одинаковые файлы
+Empty the trash?	Очистить корзину?
+Emptying the trash	Очистка корзины
+Encrypted	Зашифровано
+Ethernet	Ethernet
+Exposure	Выдержка
+Extracted	Извлечено
+Files whose name starts with a dot	Файлы, имя которых начинается с точки
+Find duplicate files	Найти одинаковые файлы
+Focal length	Фокусное расстояние
+Folders with the same name are joined. What should happen to the files?	Папки с одинаковыми именами объединяются. Что делать с файлами?
+Genre	Жанр
+In the grid; Ctrl and the wheel change it too	В сетке; Ctrl и колесо мыши тоже меняют его
+It can be taken out now	Теперь можно извлечь
+It is not there	Там этого нет
+Items cannot be taken out of an archive	Из архива нельзя удалять элементы
+Items cannot go into an archive: pack them anew	В архив нельзя добавить элементы: упакуйте заново
+Maximize	Развернуть
+Minimize	Свернуть
+Moved	Перемещено
+Moved to the trash	Перемещено в корзину
+New tabs show pictures in place of rows	Новые вкладки показывают картинки вместо строк
+No differences	Различий нет
+No item has this tag yet	Ни у одного элемента пока нет этого тега
+No terminal is installed	Терминал не установлен
+Nothing to convert to: select pictures, films, songs or documents	Нечего преобразовывать: выберите изображения, фильмы, песни или документы
+Open folders as a grid	Открывать папки сеткой
+Page size	Страница
+Password (empty: SSH key or guest)	Пароль (пусто: ключ SSH или гость)
+Password (optional, AES-256)	Пароль (необязательно, AES-256)
+Pictures, films, songs, documents and fonts show what is in them	Изображения, фильмы, песни, документы и шрифты показывают содержимое
+Pinned folders, drives, servers and tags	Закреплённые папки, диски, серверы и теги
+Regex	Регулярное выражение
+Renaming	Переименование
+Restored	Восстановлено
+Restoring	Восстановление
+Right-click an app to pin it	Щёлкните приложение правой кнопкой, чтобы закрепить
+Search apps, files and the web	Поиск приложений, файлов и в интернете
+Searching	Поиск
+Select what differs	Выбрать различия
+Space taken by the copies: {}	Место, занятое копиями: {}
+System follows the desktop, Black is for OLED screens	«Система» следует рабочему столу; «Чёрная» — для экранов OLED
+Taken	Снято
+Taken back	Отменено
+The archive is damaged or of an unknown kind	Архив повреждён или неизвестного типа
+The archive is too large	Архив слишком большой
+The archive names a path outside its folder	Архив указывает путь вне своей папки
+The archive needs a password	Архиву нужен пароль
+The connection was lost	Соединение потеряно
+The file cannot be read	Файл не удаётся прочитать
+The folder has another item with this name	В папке уже есть элемент с таким именем
+The other machine wants a password or a key	Другой компьютер требует пароль или ключ
+The other side answered something else	Другая сторона ответила нечто иное
+The other side refused	Другая сторона отказала
+The other side speaks no SFTP	Другая сторона не поддерживает SFTP
+The pane on the right with the picture and the facts of the selected file	Панель справа с изображением и сведениями о выбранном файле
+The sound could not be played	Не удалось воспроизвести звук
+There is nothing to undo	Нечего отменять
+These items are in the trash; Shift+Delete deletes them permanently	Эти элементы в корзине; Shift+Delete удаляет их навсегда
+These items cannot go to the trash	Эти элементы нельзя переместить в корзину
+This file cannot be shown	Этот файл нельзя показать
+This is no address	Это не адрес
+This is no address of a server	Это не адрес сервера
+Trash emptied	Корзина очищена
+Undoing the copy	Отмена копирования
+Undoing the move	Отмена перемещения
+Undoing the rename	Отмена переименования
+Undoing the trash	Возврат из корзины
+Used for selection, icons and buttons	Для выделения, значков и кнопок
+User name	Имя пользователя
+Words, *.pdf, ext:jpg,png or a pattern like img-?.png	Слова, *.pdf, ext:jpg,png или шаблон вида img-?.png
+based on rustyfiles by Özer Güzel	на основе rustyfiles, автор Özer Güzel
+different	отличается
+only here	только здесь
+{a} free of {b}	Свободно {a} из {b}
+{} File	Файл {}
+{} items already exist here	Уже есть здесь: {}
+“5 min ago” for a week, then the date	«5 мин назад» в течение недели, затем дата

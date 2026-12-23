@@ -1,0 +1,106 @@
+A folder cannot go into itself	Ein Ordner passt nicht in sich selbst
+A name cannot end with a dot or a space	Ein Name darf nicht mit Punkt oder Leerzeichen enden
+All commands…	Alle Befehle…
+An item is no longer there	Ein Element ist nicht mehr da
+Another item gets the same name	Ein anderes Element bekommt denselben Namen
+Aperture	Blende
+Ask before anything is deleted permanently	Vor dem endgültigen Löschen nachfragen
+Bit rate	Bitrate
+Blood	Blut
+Bluetooth	Bluetooth
+Close the desktop	Desktop schließen
+Close the dock	Dock schließen
+Command or place	Befehl oder Ort
+Compare folders	Ordner vergleichen
+Compare folders by content	Ordner nach Inhalt vergleichen
+Compared	Verglichen
+Comparing files	Dateien werden verglichen
+Connect to a server	Mit einem Server verbinden
+Connect to a server…	Mit einem Server verbinden…
+Control center	Kontrollzentrum
+Convert to	Umwandeln in
+Convert to…	Umwandeln in…
+Converted	Umgewandelt
+Converting	Wird umgewandelt
+Copied	Kopiert
+Copy the items to this computer first	Kopieren Sie die Elemente zuerst auf diesen Computer
+Creating	Wird erstellt
+Dates as time passed	Datum als vergangene Zeit
+Duplicate files	Doppelte Dateien
+Empty the trash?	Papierkorb leeren?
+Emptying the trash	Papierkorb wird geleert
+Encrypted	Verschlüsselt
+Ethernet	Ethernet
+Exposure	Belichtung
+Extracted	Entpackt
+Files whose name starts with a dot	Dateien, deren Name mit einem Punkt beginnt
+Find duplicate files	Doppelte Dateien suchen
+Focal length	Brennweite
+Folders with the same name are joined. What should happen to the files?	Gleichnamige Ordner werden zusammengeführt. Was soll mit den Dateien geschehen?
+Genre	Genre
+In the grid; Ctrl and the wheel change it too	Im Raster; Strg und Mausrad ändern sie auch
+It can be taken out now	Es kann jetzt entfernt werden
+It is not there	Nicht vorhanden
+Items cannot be taken out of an archive	Aus einem Archiv kann nichts entfernt werden
+Items cannot go into an archive: pack them anew	Einem Archiv kann nichts hinzugefügt werden: packen Sie es neu
+Maximize	Maximieren
+Minimize	Minimieren
+Moved	Verschoben
+Moved to the trash	In den Papierkorb verschoben
+New tabs show pictures in place of rows	Neue Tabs zeigen Bilder statt Zeilen
+No differences	Keine Unterschiede
+No item has this tag yet	Noch kein Element hat dieses Tag
+No terminal is installed	Kein Terminal installiert
+Nothing to convert to: select pictures, films, songs or documents	Nichts zum Umwandeln: wählen Sie Bilder, Videos, Musik oder Dokumente
+Open folders as a grid	Ordner als Raster öffnen
+Page size	Seitengröße
+Password (empty: SSH key or guest)	Passwort (leer: SSH-Schlüssel oder Gast)
+Password (optional, AES-256)	Passwort (optional, AES-256)
+Pictures, films, songs, documents and fonts show what is in them	Bilder, Videos, Musik, Dokumente und Schriften zeigen ihren Inhalt
+Pinned folders, drives, servers and tags	Angeheftete Ordner, Laufwerke, Server und Tags
+Regex	Regex
+Renaming	Wird umbenannt
+Restored	Wiederhergestellt
+Restoring	Wird wiederhergestellt
+Right-click an app to pin it	Rechtsklick auf eine App, um sie anzuheften
+Search apps, files and the web	Apps, Dateien und Web durchsuchen
+Searching	Suche läuft
+Select what differs	Unterschiede auswählen
+Space taken by the copies: {}	Von Kopien belegter Platz: {}
+System follows the desktop, Black is for OLED screens	System folgt dem Desktop, Schwarz ist für OLED-Bildschirme
+Taken	Aufgenommen
+Taken back	Zurückgenommen
+The archive is damaged or of an unknown kind	Das Archiv ist beschädigt oder von unbekannter Art
+The archive is too large	Das Archiv ist zu groß
+The archive names a path outside its folder	Das Archiv nennt einen Pfad außerhalb seines Ordners
+The archive needs a password	Das Archiv benötigt ein Passwort
+The connection was lost	Die Verbindung ist abgebrochen
+The file cannot be read	Die Datei kann nicht gelesen werden
+The folder has another item with this name	Der Ordner enthält bereits ein Element mit diesem Namen
+The other machine wants a password or a key	Der andere Rechner verlangt ein Passwort oder einen Schlüssel
+The other side answered something else	Die Gegenseite hat etwas anderes geantwortet
+The other side refused	Die Gegenseite hat abgelehnt
+The other side speaks no SFTP	Die Gegenseite spricht kein SFTP
+The pane on the right with the picture and the facts of the selected file	Der rechte Bereich mit Bild und Angaben zur ausgewählten Datei
+The sound could not be played	Der Ton konnte nicht abgespielt werden
+There is nothing to undo	Nichts zum Rückgängigmachen
+These items are in the trash; Shift+Delete deletes them permanently	Diese Elemente sind im Papierkorb; Umschalt+Entf löscht sie endgültig
+These items cannot go to the trash	Diese Elemente können nicht in den Papierkorb
+This file cannot be shown	Diese Datei kann nicht angezeigt werden
+This is no address	Das ist keine Adresse
+This is no address of a server	Das ist keine Serveradresse
+Trash emptied	Papierkorb geleert
+Undoing the copy	Kopieren wird rückgängig gemacht
+Undoing the move	Verschieben wird rückgängig gemacht
+Undoing the rename	Umbenennen wird rückgängig gemacht
+Undoing the trash	Wird aus dem Papierkorb geholt
+Used for selection, icons and buttons	Für Auswahl, Symbole und Schaltflächen
+User name	Benutzername
+Words, *.pdf, ext:jpg,png or a pattern like img-?.png	Wörter, *.pdf, ext:jpg,png oder ein Muster wie img-?.png
+based on rustyfiles by Özer Güzel	basiert auf rustyfiles von Özer Güzel
+different	anders
+only here	nur hier
+{a} free of {b}	{a} frei von {b}
+{} File	{}-Datei
+{} items already exist here	{} Elemente sind hier bereits vorhanden
+“5 min ago” for a week, then the date	„Vor 5 Min.“ eine Woche lang, danach das Datum

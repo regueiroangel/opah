@@ -1,0 +1,158 @@
+/// File Explorer's order for names: without case, digit runs as numbers ("file2" before "file10"), signs before digits before
+/// letters, accented Latin letters beside their base letter, everything else by the user's collation.
+///
+/// rustyfiles turns a name into 32-bit weights and compares those with a comparison sort. Here a name becomes a byte string whose
+/// plain byte order IS the natural order, so a whole listing is sorted by radix passes and no two names are ever compared twice.
+///
+/// One element per character, or per digit run:
+/// - a sign (ASCII, not alphanumeric): its code + 1, so 1..128
+/// - a digit run: 0x90, digits without leading zeros + 1, those digits, all digits + 1 (by value, then fewer zeros first)
+/// - a letter: 0xA0 + 2 * place in the alphabet, one more or less for the Turkish letters
+/// - any other character: 0xE0, its collation key, 0, its code point in 3 bytes
+/// and a 0 at the end. No element starts with 0, so no key is a prefix of another.
+namespace opah
+
+/// The order of characters the weights cannot place (Han, kana, Cyrillic, Greek).
+pub shareable service Collation default Collation.CodePoint {
+    /// Appends the key of `c`: bytes whose order is the collation's. None: by code point.
+    fn push_key(c: u32, mut out: std.bytes.Bytes)
+    /// On a Turkish system a capital `I` is the capital of the dotless `ı`.
+    fn turkish() -> bool
+}
+
+pub layer Collation.CodePoint: Collation {
+    fn push_key(_c: u32, mut _out: std.bytes.Bytes) {}
+    fn turkish() -> bool { false }
+}
+
+const DIGITS: u8 = 0x90
+const OTHER: u8 = 0xE0
+const DOTLESS_I: u8 = 0xAF
+
+/// The element of every ASCII character but the digits.
+const ASCII_KEY: [u8; 128] = {
+    let t: [u8; 128] = [0u8; 128]
+    for i in 0..128u64 {
+        let c = i.to_u8()
+        t[i] = if c >= 'a' && c <= 'z' { 0xA0u8 + (c - 'a') * 2 } else if c >= 'A' && c <= 'Z' { 0xA0u8 + (c - 'A') * 2 } else { c + 1 }
+    }
+    t
+}
+
+@inline
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Appends the key of `name`, its closing 0 included.
+pub fn push_natural_key(name: [u8], turkish: bool, mut out: std.bytes.Bytes) needs { Collation } {
+    let i: u64 = 0
+    let n = name.len()
+    while i < n {
+        let b = name[i]
+        if is_digit(b) {
+            let zeros = i
+            while zeros < n && name[zeros] == '0' { zeros += 1 }
+            let end = zeros
+            while end < n && is_digit(name[end]) { end += 1 }
+            out.push_byte(DIGITS)
+            // (a name is 255 bytes at most, but a search text or an archive's member may be longer)
+            push_count(end - zeros, mut out)
+            out.push_bytes(name[zeros..end])
+            push_count(end - i, mut out)
+            i = end
+        } else if b < 128 {
+            out.push_byte(if turkish && b == 'I' { DOTLESS_I } else { ASCII_KEY[b.to_u64()] })
+            i += 1
+        } else {
+            let (c, size) = decode(name, i)
+            push_wide(c, mut out)
+            i += size
+        }
+    }
+    out.push_byte(0)
+}
+
+@inline
+fn push_count(n: u64, mut out: std.bytes.Bytes) {
+    if n < 254 { out.push_byte(n.to_u8() + 1) } else {
+        out.push_byte(255)
+        out.push_u32_be(n.to_u32())
+    }
+}
+
+fn push_wide(c: u32, mut out: std.bytes.Bytes) needs { Collation } {
+    let l = if c < 0x250 { c } else { lower_of(c) }
+    let w: u8 = if l < 128 { ASCII_KEY[l.to_u64()] } else if l < 0x250 { LATIN_WEIGHT[l.to_u64() - 128] } else { vietnamese(l) }
+    if w != 0 {
+        out.push_byte(w)
+        return
+    }
+    out.push_byte(OTHER)
+    let low = if c < 0x250 { lower_of(c) } else { l }
+    Collation.push_key(low, mut out)
+    out.push_byte(0)
+    out.push_u24_be(low)
+}
+
+/// The Vietnamese letters with a tone mark (Ạ U+1EA0 to ỹ U+1EF9) run a, e, i, o, u, y in order.
+fn vietnamese(l: u32) -> u8 {
+    if l < 0x1EA0 || l > 0x1EF9 { return 0 }
+    let base: u8 = if l <= 0x1EB7 { 'a' } else if l <= 0x1EC7 { 'e' } else if l <= 0x1ECB { 'i' } else if l <= 0x1EE3 { 'o' } else if l <= 0x1EF1 { 'u' } else { 'y' }
+    0xA0u8 + (base - 'a') * 2
+}
+
+pub fn lower_of(c: u32) -> u32 {
+    if std.text.Char.check(c) is .Some(ch) { std.text.lower_char(ch) } else { c }
+}
+
+/// The character at `i` and its size in bytes. A byte that is not UTF-8 is a character of its own (names on Linux are bytes).
+pub fn decode(b: [u8], i: u64) -> (u32, u64) {
+    let c = b[i].to_u32()
+    let left = b.len() - i
+    if c < 0x80 { return (c, 1) }
+    if c >= 0xC2 && c < 0xE0 && left > 1 && tail(b[i + 1]) {
+        return ((c & 31) << 6 | bits(b[i + 1]), 2)
+    }
+    if c >= 0xE0 && c < 0xF0 && left > 2 && tail(b[i + 1]) && tail(b[i + 2]) {
+        let x = (c & 15) << 12 | bits(b[i + 1]) << 6 | bits(b[i + 2])
+        if x >= 0x800 && (x < 0xD800 || x > 0xDFFF) { return (x, 3) }
+    }
+    if c >= 0xF0 && c < 0xF5 && left > 3 && tail(b[i + 1]) && tail(b[i + 2]) && tail(b[i + 3]) {
+        let x = (c & 7) << 18 | bits(b[i + 1]) << 12 | bits(b[i + 2]) << 6 | bits(b[i + 3])
+        if x >= 0x10000 && x < 0x110000 { return (x, 4) }
+    }
+    (0xFFFD, 1)
+}
+
+@inline
+fn tail(b: u8) -> bool { b & 0xC0 == 0x80 }
+@inline
+fn bits(b: u8) -> u32 { (b & 63).to_u32() }
+
+/// The natural order of two names. For a single pair; a listing goes through [[Order.sort]].
+pub fn natural_cmp(a: str, b: str) -> Ordering needs { Collation } {
+    let ka = std.bytes.Bytes.new()
+    let kb = std.bytes.Bytes.new()
+    let tr = Collation.turkish()
+    push_natural_key(a, tr, mut ka)
+    push_natural_key(b, tr, mut kb)
+    match std.bytes.cmp(ka, kb) {
+        .Equal => std.bytes.cmp(a, b)
+        o => o
+    }
+}
+
+/// Appends `text` in lower case.
+pub fn push_lower(text: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if b < 128 {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            i += 1
+        } else {
+            let (c, size) = decode(text, i)
+            let _ = out.push_scalar(lower_of(c))
+            i += size
+        }
+    }
+}

@@ -1,0 +1,199 @@
+/// The two pages that show no folder: the start page and the settings.
+namespace opah
+
+fn page_head(mut v: ui.View<Msg>, l: Look, key: str, text: str) { v.text(key, text, words(mut v, 13.0, ui.FACE_SEMIBOLD, l.text)) }
+
+fn card_style(mut v: ui.View<Msg>, l: Look) -> ui.StyleId { v.style(ui.Style { radius: 10.0, bg: .Some(l.hover), hover_bg: .Some(l.press), pressed_bg: .Some(l.press), border_w: 1.0, border: .Some(l.border) }) }
+
+/// The start page: the user's folders, the disks, and the files used last.
+fn draw_home(a: App, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let w = a.width - a.side_w() - 10.0
+    let inner = std.num.min(w - 48.0, 1100.0)
+    v.scroll("home", ui.Box.fill()) { mut v => v.col("in", ui.Box { w: .Fill, h: .Hug, gap: 14.0, pad: ui.Insets.xy(24.0, 22.0) }) { mut v =>
+        page_head(mut v, l, "h1", tr("Quick access"))
+        let columns = std.num.max(2u64, whole(inner / 170.0))
+        draw_cards(a, l, mut v, "quick", inner, columns, .Pinned, 78.0)
+        page_head(mut v, l, "h2", tr("Drives"))
+        draw_cards(a, l, mut v, "drives", inner, std.num.max(1u64, whole(inner / 270.0)), .Drives, 78.0)
+        let nets = false
+        for p in a.places { if p.group == .Network { nets = true } }
+        if nets {
+            page_head(mut v, l, "h3", tr("Network"))
+            draw_cards(a, l, mut v, "nets", inner, std.num.max(1u64, whole(inner / 270.0)), .Network, 56.0)
+        }
+        if !a.recent.is_empty() {
+            page_head(mut v, l, "h4", tr("Recent"))
+            v.col("recent", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v =>
+                for i in 0..a.recent.len() {
+                    let (path, ms) = a.recent[i]
+                    let style = press_style(mut v, l, false, 6.0)
+                    v.stack_ix(i, ui.Box { h: .Fixed(38.0) }) { mut v =>
+                        v.button_box("hit", "", .Fill, .Fill, style, .Go { path: path.clone() })
+                        v.describe(0, text_of(leaf_of(path)))
+                        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 11.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                            if a.icons.len() > 0 { v.image("icon", ui.Size { w: 20.0, h: 20.0 }, a.icons[icon_of(Entry.named(), ext_of(path)).place()]) }
+                            v.text_box("name", cut_to(mut v, text_of(leaf_of(path)), 13.0, ui.FACE_REGULAR, inner * 0.42), .Fixed(inner * 0.45), .Hug, words(mut v, 13.0, ui.FACE_REGULAR, l.text))
+                            v.text_box("where", cut_to(mut v, text_of(parent_of(path)), 12.0, ui.FACE_REGULAR, inner * 0.3), .Fill, .Hug, words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+                            v.text("when", when_text(a, ms), words(mut v, 12.0, ui.FACE_REGULAR, l.dim))
+                        }
+                    }
+                }
+            }
+        }
+    } }
+}
+
+/// The places of a group as cards.
+fn draw_cards(a: App, l: Look, mut v: ui.View<Msg>, key: str, w: f32, columns: u64, group: Group, h: f32) needs { Words } {
+    let own: Vec<u64> = []
+    for i in 0..a.places.len() { if a.places[i].group == group { own.push(i) } }
+    let card_w = (w - (columns - 1).to_f32() * 10.0) / columns.to_f32()
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug, gap: 10.0 }) { mut v =>
+        for line in 0..(own.len() + columns - 1) / columns {
+            v.row_ix(line, ui.Box { h: .Fixed(h), gap: 10.0 }) { mut v =>
+                for k in line * columns..std.num.min((line + 1) * columns, own.len()) {
+                    let p: view Place = a.places[own[k]]
+                    let style = card_style(mut v, l)
+                    v.stack_ix(k, ui.Box { w: .Fixed(card_w), h: .Fill }) { mut v =>
+                        v.button_box("hit", "", .Fill, .Fill, style, .Go { path: p.path.clone() })
+                        v.describe(0, p.label)
+                        if group == .Pinned {
+                            v.col("in", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 9.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                                line_icon(mut v, "sign", p.line, 22.0, l.accent)
+                                v.text("label", cut_to(mut v, p.label, 13.0, ui.FACE_MEDIUM, card_w - 28.0), words(mut v, 13.0, ui.FACE_MEDIUM, l.text))
+                            }
+                        } else {
+                            v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 13.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                                line_icon(mut v, "sign", p.line, 26.0, l.accent)
+                                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                    v.text("label", cut_to(mut v, p.label, 13.0, ui.FACE_MEDIUM, card_w - 70.0), words(mut v, 13.0, ui.FACE_MEDIUM, l.text))
+                                    if p.used >= 0.0 {
+                                        meter(mut v, l, "used", card_w - 70.0, 4.0, p.used, if p.used > 0.9 { l.bad } else { l.accent })
+                                        v.text("free", tr("{a} free of {b}").replace("{a}", size_said(p.free)).replace("{b}", size_said(p.size)), words(mut v, 11.5, ui.FACE_REGULAR, l.dim))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if group != .Drives { v.on_input { move e => match e.kind {
+                        .Down { button: .Right, .. } => .Send(.PlaceMenu { at: own[k], x: e.x + e.rect.x, y: e.y + e.rect.y })
+                        _ => .Pass
+                    } } }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a setting has the words typed in the box of the page.
+fn is_wanted(a: App, label: str, more: str) -> bool needs { Words } {
+    if a.wanted == "" { return true }
+    folded_text("${tr(label)} $label ${tr(more)}", .Search).contains(folded_text(a.wanted, .Search))
+}
+
+/// A setting: an icon, its name and what it does, and at the right what `body` draws.
+@inline
+fn setting(mut v: ui.View<Msg>, l: Look, w: f32, icon: Line, label: str, more: str, body: |mut ui.View<Msg>| -> ()) needs { Words } {
+    let ground = v.style(ui.Style { radius: 9.0, bg: .Some(l.hover), border_w: 1.0, border: .Some(l.border) })
+    v.row(label, ui.Box { w: .Fixed(w), h: .Fixed(62.0), align: .Center, gap: 15.0, pad: ui.Insets.xy(16.0, 0.0), style: ground }) { mut v =>
+        line_icon(mut v, "sign", icon, 19.0, l.accent)
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("label", tr(label), words(mut v, 13.5, ui.FACE_MEDIUM, l.text))
+            if more != "" { v.text("more", tr(more), words(mut v, 12.0, ui.FACE_REGULAR, l.dim)) }
+        }
+        body(mut v)
+    }
+}
+
+/// A few answers side by side, one of them on.
+fn choices(mut v: ui.View<Msg>, l: Look, names: [str], at: u64, what: Setting) needs { Words } {
+    let ground = v.style(ui.Style { radius: 8.0, bg: .Some(l.hover), pad: ui.Insets.all(2.0) })
+    v.row("choices", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 2.0, style: ground }) { mut v =>
+        for i in 0..names.len() {
+            let on = i == at
+            let style = v.style(ui.Style { radius: 6.0, bg: .Some(if on { l.accent } else { ui.Color.clear() }), hover_bg: .Some(if on { l.accent } else { l.press }), color: .Some(if on { l.on_accent } else { l.text }), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(11.0, 3.0) })
+            v.button_box(names[i], tr(names[i]), .Hug, .Fill, style, .Set { what, to: i })
+        }
+    }
+}
+
+const SWITCHES: [(Setting, Line, str, str); 7] = [
+    (.Thumbs, .Image, "Show thumbnails", "Pictures, films, songs, documents and fonts show what is in them")
+    (.Preview, .PanelRight, "Preview pane", "The pane on the right with the picture and the facts of the selected file")
+    (.Side, .PanelLeft, "Sidebar", "Pinned folders, drives, servers and tags")
+    (.Hidden, .Eye, "Show hidden items", "Files whose name starts with a dot")
+    (.Relative, .Clock, "Dates as time passed", "“5 min ago” for a week, then the date")
+    (.Grid, .LayoutGrid, "Open folders as a grid", "New tabs show pictures in place of rows")
+    (.Ask, .CircleAlert, "Confirm before deleting", "Ask before anything is deleted permanently")
+]
+
+fn draw_settings(a: App, l: Look, mut v: ui.View<Msg>) needs { DrawNeeds } {
+    let w = std.num.min(a.width - a.side_w() - 58.0, 860.0)
+    v.scroll("settings", ui.Box.fill()) { mut v => v.col("in", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: ui.Insets.xy(24.0, 20.0) }) { mut v =>
+        v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(38.0), align: .Center }) { mut v =>
+            v.text("title", tr("Settings"), words(mut v, 22.0, ui.FACE_SEMIBOLD, l.text))
+            v.spacer("rest", .Fill, .Fill)
+            v.field("wanted", tr("Search settings"), a.wanted, ui.FieldSpec { w: .Fixed(230.0), h: .Fixed(32.0), style: field_style(mut v, l, a.wanted == "") }, |move s| Msg.Type { text: s })
+        }
+        if is_wanted(a, "Theme", "Appearance") { setting(mut v, l, w, .Palette, "Theme", "System follows the desktop, Black is for OLED screens") { mut v => choices(mut v, l, THEMES, a.settings.theme, .Theme) } }
+        if is_wanted(a, "Accent color", "Appearance") {
+            setting(mut v, l, w, .Zap, "Accent color", "Used for selection, icons and buttons") { mut v =>
+                v.row("inks", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                    for i in 0..ACCENTS.len() {
+                        let (name, bright, deep) = ACCENTS[i]
+                        let on = i == a.settings.accent
+                        let ink = if i == 0 { look_of(1, a.system_look.1).accent } else { ui.Color.from_rgb(if l.dark { bright } else { deep }, 1.0) }
+                        let style = v.style(ui.Style { radius: 13.0, bg: .Some(ink), border_w: if on { 2.0 } else { 0.0 }, border: .Some(l.text), hover_opacity: .Some(0.8) })
+                        v.stack(name, ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+                            v.button_box("hit", "", .Fill, .Fill, style, .Set { what: .Accent, to: i })
+                            v.describe(0, tr(name))
+                            if i == 0 || on { v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => line_icon(mut v, "sign", if on { .Check } else { .Monitor }, 13.0, l.on_accent) } }
+                        }
+                    }
+                }
+            }
+        }
+        if is_wanted(a, "Icon size", "Grid view") {
+            setting(mut v, l, w, .Maximize, "Icon size", "In the grid; Ctrl and the wheel change it too") { mut v =>
+                small_tool(mut v, l, "less", .Minus, tr("Zoom out"), 28.0, 14.0, .Do { act: .Smaller })
+                meter(mut v, l, "size", 120.0, 4.0, (a.settings.tile - TILE_LEAST) / (TILE_MOST - TILE_LEAST), l.accent)
+                small_tool(mut v, l, "more-size", .Plus, tr("Zoom in"), 28.0, 14.0, .Do { act: .Larger })
+            }
+        }
+        for (what, icon, label, more) in SWITCHES {
+            if !is_wanted(a, label, more) { continue }
+            let on = match what { .Thumbs => a.settings.thumbs, .Preview => a.settings.preview, .Side => a.settings.side, .Hidden => a.settings.hidden, .Relative => a.settings.relative, .Grid => a.settings.grid, _ => a.settings.ask }
+            setting(mut v, l, w, icon, label, more) { mut v => switch(mut v, l, "switch", tr(label), on, .Set { what, to: 9 }) }
+        }
+        if is_wanted(a, "Language", "") { draw_languages(a, l, w, mut v) }
+        if is_wanted(a, "About", "") {
+            setting(mut v, l, w, .Info, "About", "") { mut v => v.text("what", "Opah $VERSION · MIT · ${tr("based on rustyfiles by Özer Güzel")}", words(mut v, 12.5, ui.FACE_REGULAR, l.dim)) }
+        }
+    } }
+}
+
+pub const VERSION: str = "0.1.0"
+
+/// All languages, by the names they have for themselves.
+fn draw_languages(a: App, l: Look, w: f32, mut v: ui.View<Msg>) needs { Words } {
+    let ground = v.style(ui.Style { radius: 9.0, bg: .Some(l.hover), border_w: 1.0, border: .Some(l.border), pad: ui.Insets.all(14.0) })
+    let columns = std.num.max(2u64, whole((w - 28.0) / 160.0))
+    let cell = (w - 28.0) / columns.to_f32()
+    v.col("languages", ui.Box { w: .Fixed(w), h: .Hug, gap: 8.0, style: ground }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(28.0), align: .Center, gap: 15.0 }) { mut v =>
+            line_icon(mut v, "sign", .Languages, 19.0, l.accent)
+            v.text("label", tr("Language"), words(mut v, 13.5, ui.FACE_MEDIUM, l.text))
+        }
+        let n = LANGUAGES.len() + 1
+        for line in 0..(n + columns - 1) / columns {
+            v.row_ix(line, ui.Box { h: .Fixed(28.0) }) { mut v =>
+                for k in line * columns..std.num.min((line + 1) * columns, n) {
+                    let (code, name) = if k == 0 { ("", tr("Use system setting")) } else { (LANGUAGES[k - 1].0, LANGUAGES[k - 1].1.clone()) }
+                    let on = code == a.settings.language
+                    let style = v.style(ui.Style { radius: 6.0, bg: .Some(if on { l.accent } else { ui.Color.clear() }), hover_bg: .Some(if on { l.accent } else { l.press }), color: .Some(if on { l.on_accent } else { l.text }), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 3.0) })
+                    v.button_box("k$k", cut_to(mut v, name, 12.5, ui.FACE_REGULAR, cell - 22.0), .Fixed(cell), .Fill, style, .Language { to: code.clone() })
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+/// Renames of items that lie in one folder.
+namespace opah
+
+/// Gives the items of `folder` their new names, in an order that overwrites nothing.
+pub fn apply_names(folder: [u8], from: Vec<str>, to: Vec<str>, progress: Progress) -> Outcome needs { FilesSys } {
+    let out = Outcome.new()
+    let tag = std.perf.now_ns()
+    let steps = rename_steps(from, to, { i => ".opah-$tag-$i.name" })
+    progress.expect(steps.len(), 0)
+    for s in steps {
+        let a = child_path(folder, s.from)
+        let b = child_path(folder, s.to)
+        let code = try { rename_new(a, b)?; 0 } catch { std.os.Errno { code } => code }
+        progress.add(1, 0)
+        out.fail(a, code)
+        if code == 0 { out.done.push(Moved { from: a, to: b }) }
+    }
+    // an item that got no further than its temporary name takes the old one again
+    for i in 0..from.len() {
+        let temporary = child_path(folder, ".opah-$tag-$i.name")
+        let _ = try rename_new(temporary, child_path(folder, from[i]))
+    }
+    out
+}
+
+/// Takes back what a move or a rename did, last step first.
+pub fn move_back(done: Vec<Moved>, progress: Progress) -> Outcome needs { std.os.Libc, std.tasks.Tasks, FilesSys } {
+    let out = Outcome.new()
+    progress.expect(done.len(), 0)
+    let i = done.len()
+    while i > 0 {
+        i -= 1
+        let code = try { rename_new(done[i].to, done[i].from)?; 0 } catch { std.os.Errno { code } => code }
+        if code == std.os.EXDEV && look_at(done[i].from) is .None {
+            let plan = TransferPlan { kind: .Move, folder: bytes_of(parent_of(done[i].from)), items: [] }
+            let is_dir = if look_at(done[i].to) is .Some(s) { is_folder(s) } else { false }
+            plan.items.push(Planned { from: done[i].to.clone(), to: done[i].from.clone(), from_dir: is_dir, taken: false, taken_dir: false })
+            let did = run_transfer(plan, progress)
+            for f in did.failures { out.failures.push(f.clone()) }
+            code = 0
+        }
+        out.fail(done[i].to, code)
+        if code == 0 { out.done.push(Moved { from: done[i].to.clone(), to: done[i].from.clone() }) }
+        progress.add(1, 0)
+    }
+    out
+}

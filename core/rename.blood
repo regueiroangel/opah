@@ -1,0 +1,355 @@
+/// Many names changed at once: what each becomes, what stops one, and the order of the renames. Nothing here touches the disk.
+namespace opah
+
+pub struct RenameItem {
+    pub name: str
+    pub is_dir: bool
+    pub modified_ms: i64
+    /// 0 when unknown.
+    pub created_ms: i64
+}
+
+@derive(Copy, Eq)
+pub enum LetterCase { Lower, Upper, Title }
+
+pub enum RenameRule {
+    Replace { find: str, with: str, any_case: bool, is_regex: bool }
+    /// `{n}` or `{n:03}` counts, `{name}` and `{ext}` are the old ones, `{date}`, `{created}` and `{today}` are days.
+    Pattern { text: str, start: i64, step: i64 }
+    Case { to: LetterCase }
+    Around { before: str, after: str }
+}
+
+@derive(Copy, Eq)
+pub enum NameFault { Empty, BadCharacter, BadEnd, Reserved, TooLong, Duplicate, Exists, BadRegex }
+
+pub fn NameFault.text(f: NameFault) -> str {
+    match f {
+        .Empty => "A name cannot be empty"
+        .BadCharacter => "A name cannot hold < > : \" / \\ | ? * or a control character"
+        .BadEnd => "A name cannot end with a dot or a space"
+        .Reserved => "Windows keeps this name for a device"
+        .TooLong => "The name is too long"
+        .Duplicate => "Another item gets the same name"
+        .Exists => "The folder has another item with this name"
+        .BadRegex => "This is not a regular expression"
+    }
+}
+
+pub enum NewName {
+    Is { name: str }
+    Bad { fault: NameFault }
+}
+
+/// Where the extension starts, with its dot. A name that only starts with a dot has none.
+fn stem_end(name: str, is_dir: bool) -> u64 {
+    if is_dir { return name.len() }
+    let at = ext_at(name)
+    if at < name.len() { at - 1 } else if name.len() > 1 && name.ends_with(".") { name.len() - 1 } else { name.len() }
+}
+
+/// The new name of every item, in order. `others` are the names in the folder that are not renamed. `whole` changes the extension too.
+pub fn new_names(items: Vec<RenameItem>, rule: RenameRule, whole: bool, others: Vec<str>, today_ms: i64, turkish: bool) -> Vec<NewName> needs { std.sys.Clock } {
+    let finder = finder_of(rule)
+    let today = day_text(today_ms)
+    let out: Vec<NewName> = []
+    let count: std.Map<str, u64> = std.Map.new()
+    for i in 0..items.len() {
+        let n = new_name(items[i], i, rule, whole, finder, today, turkish)
+        if n is .Is { name } {
+            if name_fault(name) is .Some(fault) { n = .Bad { fault } } else {
+                let key = lower_text(name)
+                count.insert(key.clone(), (count.lookup(key) ?? 0) + 1)
+            }
+        }
+        out.push(n)
+    }
+    let there: std.Map<str, bool> = std.Map.new()
+    for o in others { there.insert(lower_text(o), true) }
+    for i in 0..out.len() {
+        let fault: Option<NameFault> = match out[i] {
+            .Is { name } => {
+                let key = lower_text(name)
+                if (count.lookup(key) ?? 0) > 1 { .Some(.Duplicate) } else if there.contains(key) { .Some(.Exists) } else { .None }
+            }
+            .Bad { .. } => .None
+        }
+        if fault is .Some(f) { out[i] = .Bad { fault: f } }
+    }
+    out
+}
+
+/// The text to find, built once for all items.
+enum Finder { Nothing, Broken, Found { matcher: regex.Matcher } }
+
+fn finder_of(rule: RenameRule) -> Finder {
+    match rule {
+        .Replace { find, any_case, is_regex, .. } => {
+            if find == "" { return .Nothing }
+            let pattern = std.bytes.Bytes.new()
+            if any_case { pattern.push_str("(?i)") }
+            if is_regex { pattern.push_str(find) } else {
+                for i in 0..find.len() {
+                    let b = find.byte(i)
+                    if b < 128 && !std.text.is_ascii_alnum(b) && b > ' ' && b != '_' { pattern.push_byte('\\') }
+                    pattern.push_byte(b)
+                }
+            }
+            try { Finder.Found { matcher: regex.Matcher.compile(text_of(pattern), regex.CompileOptions {})? } } catch { regex.Refused { .. } => .Broken }
+        }
+        _ => .Nothing
+    }
+}
+
+fn new_name(item: RenameItem, at: u64, rule: RenameRule, whole: bool, finder: Finder, today: str, turkish: bool) -> NewName needs { std.sys.Clock } {
+    let cut = stem_end(item.name, item.is_dir)
+    let stem = item.name[0..cut].clone()
+    let ext = item.name[cut..item.name.len()].clone()
+    let target = if whole { item.name.clone() } else { stem.clone() }
+    let tail = if whole { "" } else { ext.clone() }
+    let body = match rule {
+        .Replace { with, is_regex, .. } => match finder {
+            .Nothing => target
+            .Broken => return .Bad { fault: .BadRegex }
+            .Found { matcher } => replaced(target, matcher, with, is_regex)
+        }
+        .Pattern { text, start, step } => {
+            let n = start + step * at.to_i64()
+            fill(text, { token => match token {
+                "name" => .Some(target.clone())
+                "ext" => .Some(if ext == "" { "" } else { ext[1..ext.len()].clone() })
+                "date" => .Some(day_text(item.modified_ms))
+                "created" => .Some(day_text(item.created_ms))
+                "today" => .Some(today.clone())
+                "n" => .Some("$n")
+                t => if t.starts_with("n:") { padded(n, t[2..t.len()]) } else { .None }
+            } })
+        }
+        .Case { to } => {
+            // (the extension never takes a language's rules: ".AVI" is ".avi", not ".avı")
+            let words = if whole { stem.clone() } else { target.clone() }
+            let cased = bytes_of(cased_text(words, to, turkish))
+            if whole { for i in 0..ext.len() { cased.push_byte(if to == .Upper { std.text.ascii_upper(ext.byte(i)) } else { std.text.ascii_lower(ext.byte(i)) }) } }
+            text_of(cased)
+        }
+        .Around { before, after } => "$before$target$after"
+    }
+    .Is { name: "$body$tail" }
+}
+
+fn replaced(text: str, m: regex.Matcher, with: str, is_regex: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for c in m.captures_all(text) {
+        let Some(span) = c.get(0) else { continue }
+        out.push_str(text[at..span.lo])
+        if is_regex { regex.expand_template_into(with, text, c, mut out) } else { out.push_str(with) }
+        at = span.hi
+    }
+    out.push_str(text[at..text.len()])
+    text_of(out)
+}
+
+/// `text` with each `{token}` that `look` knows filled in. The others stay as they are, so a typo shows.
+pub fn fill(text: str, look: |str| -> Option<str>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = std.bytes.find_byte(text, at, text.len(), '{')
+        out.push(text[at..open])
+        if open == text.len() { break }
+        let close = std.bytes.find_byte(text, open, text.len(), '}')
+        if close == text.len() {
+            out.push(text[open..close])
+            break
+        }
+        match look(text[open + 1..close].clone()) {
+            .Some(t) => out.push(t)
+            .None => out.push(text[open..close + 1])
+        }
+        at = close + 1
+    }
+    out
+}
+
+fn padded(n: i64, width: str) -> Option<str> {
+    if width == "" || width.len() > 9 { return .None }
+    let w: u64 = 0
+    for i in 0..width.len() {
+        let b = width.byte(i)
+        if b < '0' || b > '9' { return .None }
+        w = w * 10 + (b - '0').to_u64()
+    }
+    w = std.num.min(w, 32)
+    let digits = if n < 0 { "${0 - n}" } else { "$n" }
+    let out = if n < 0 { "-" } else { "" }
+    while out.len() + digits.len() < w { out.push("0") }
+    .Some("$out$digits")
+}
+
+fn day_text(ms: i64) -> str needs { std.sys.Clock } { if ms == 0 { "" } else { local_text(ms, "%Y-%m-%d") } }
+
+pub fn lower_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_lower(s, mut b)
+    text_of(b)
+}
+
+fn is_turkish_letter(c: u32) -> bool {
+    match c {
+        0xE7 | 0x11F | 0x131 | 0xF6 | 0x15F | 0xFC | 0xC7 | 0x11E | 0x130 | 0xD6 | 0x15E | 0xDC => true
+        _ => false
+    }
+}
+
+/// Lower, upper or title case, word by word: a word with a Turkish letter takes the dotted and dotless i when the names are Turkish.
+pub fn cased_text(s: str, to: LetterCase, turkish: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let word: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, size) = decode(s, i)
+        let letter = is_word_letter(c)
+        // (an apostrophe inside a word belongs to it in title case)
+        let joins = to == .Title && is_apostrophe(c) && word.len() > 0
+        if letter || joins { word.push(c) } else {
+            push_word(word, to, turkish, mut out)
+            word.clear()
+            let _ = out.push_scalar(c)
+        }
+        i += size
+    }
+    push_word(word, to, turkish, mut out)
+    text_of(out)
+}
+
+fn is_word_letter(c: u32) -> bool { if std.text.Char.check(c) is .Some(ch) { std.text.is_alphanumeric(ch) } else { false } }
+fn is_apostrophe(c: u32) -> bool { c == '\'' || c == 0x2019 }
+
+fn push_word(word: Vec<u32>, to: LetterCase, turkish: bool, mut out: std.bytes.Bytes) {
+    let tr = false
+    for c in word { tr = tr || turkish && is_turkish_letter(c) }
+    let starts = true
+    for i in 0..word.len() {
+        let c = word[i]
+        if is_apostrophe(c) {
+            let _ = out.push_scalar(c)
+            starts = !is_joined(word, i + 1)
+            continue
+        }
+        let up = to == .Upper || to == .Title && starts
+        starts = false
+        if up { push_upper(c, tr, mut out) } else { push_lower_letter(c, tr, mut out) }
+    }
+}
+
+/// Whether the part after an apostrophe is an ending ("Life's", "don't") and not a name of its own ("O'Brien").
+fn is_joined(word: Vec<u32>, from: u64) -> bool {
+    let part = ""
+    let i = from
+    while i < word.len() && !is_apostrophe(word[i]) {
+        if word[i] > 127 { return false }
+        part.push_byte(std.text.ascii_lower((word[i] & 127).to_u8()))
+        i += 1
+    }
+    match part {
+        "s" | "t" | "d" | "m" | "re" | "ve" | "ll" | "am" | "i" | "n" => true
+        _ => false
+    }
+}
+
+fn push_upper(c: u32, tr: bool, mut out: std.bytes.Bytes) {
+    if c == 0xDF {
+        out.push_str("SS")
+        return
+    }
+    let u: u32 = if c == 'i' && tr { 0x130 } else if c == 0x131 { 'I' } else if std.text.Char.check(c) is .Some(ch) { std.text.upper_char(ch) } else { c }
+    let _ = out.push_scalar(u)
+}
+
+fn push_lower_letter(c: u32, tr: bool, mut out: std.bytes.Bytes) {
+    let l: u32 = if c == 'I' && tr { 0x131 } else if c == 0x130 { 'i' } else { lower_of(c) }
+    let _ = out.push_scalar(l)
+}
+
+/// What keeps a name from being used. The rules of Windows count too: a folder is often shared with one.
+pub fn name_fault(name: str) -> Option<NameFault> {
+    if name.trim() == "" { return .Some(.Empty) }
+    let units: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        match b {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => return .Some(.BadCharacter)
+            _ => {}
+        }
+        if b < 32 { return .Some(.BadCharacter) }
+        // (UTF-16 units: one per character, two for one of four bytes)
+        if b & 0xC0 != 0x80 { units += 1 }
+        if b >= 0xF0 { units += 1 }
+    }
+    if name.ends_with(".") || name.ends_with(" ") { return .Some(.BadEnd) }
+    let dot = std.bytes.find_byte(name, 0, name.len(), '.')
+    if is_device(cased_text(name[0..dot].trim_end().clone(), .Upper, false)) { return .Some(.Reserved) }
+    if units > 255 { return .Some(.TooLong) }
+    .None
+}
+
+fn is_device(base: str) -> bool {
+    match base {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => return true
+        _ => {}
+    }
+    if !base.starts_with("COM") && !base.starts_with("LPT") { return false }
+    match base[3..base.len()].clone() {
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true
+        _ => false
+    }
+}
+
+/// One rename inside the folder.
+pub struct RenameStep { pub from: str, pub to: str }
+
+/// The renames in an order that overwrites nothing: a name that another item still has is reached through `temp(i)`.
+pub fn rename_steps(from: Vec<str>, to: Vec<str>, temp: |u64| -> str) -> Vec<RenameStep> {
+    let old: std.Map<str, bool> = std.Map.new()
+    for i in 0..from.len() { if from[i] != to[i] { old.insert(lower_text(from[i]), true) } }
+    let out: Vec<RenameStep> = []
+    let direct: Vec<RenameStep> = []
+    let back: Vec<RenameStep> = []
+    for i in 0..from.len() {
+        if from[i] == to[i] { continue }
+        let key = lower_text(to[i])
+        if key != lower_text(from[i]) && old.contains(key) {
+            let t = temp(i)
+            out.push(RenameStep { from: from[i].clone(), to: t.clone() })
+            back.push(RenameStep { from: t, to: to[i].clone() })
+        } else { direct.push(RenameStep { from: from[i].clone(), to: to[i].clone() }) }
+    }
+    for s in direct { out.push(s.clone()) }
+    for s in back { out.push(s.clone()) }
+    out
+}
+
+/// A typed name without the characters Windows refuses, as a person would have written it: "Episode 1: Start" is "Episode 1 - Start".
+pub fn tidy_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        match b {
+            ':' => out.push_str(if ends_blank(out) { "- " } else { " - " })
+            '/' | '\\' | '|' => out.push_byte('-')
+            '"' => out.push_byte('\'')
+            '*' | '?' | '<' | '>' => {}
+            _ => if b >= 32 { out.push_byte(b) }
+        }
+    }
+    let single = std.bytes.Bytes.new()
+    let all = out.view_of()
+    for i in 0..all.len() { if !(all[i] == ' ' && ends_blank(single)) { single.push_byte(all[i]) } }
+    let kept = single.view_of()
+    let end = kept.len()
+    while end > 0 && (kept[end - 1] == ' ' || kept[end - 1] == '.') { end -= 1 }
+    text_of(kept[0..end]).trim_start().clone()
+}
+
+fn ends_blank(b: [u8]) -> bool { b.len() > 0 && b[b.len() - 1] == ' ' }

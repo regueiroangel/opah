@@ -1,0 +1,580 @@
+/// The compression of RAR 2.9 to 4: LZ blocks and PPMd blocks, with small programs that undo filters. Only the programs WinRAR ships
+/// are known, and they run as code of our own. After rarchive (MIT, Copyright (c) 2026 Özer Güzel), whose layout of the bits follows
+/// the `rars` crate and libarchive.
+namespace opah
+
+const RAR3_TABLE: u64 = 404
+const RAR3_LEN_BASE: [u64; 28] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224]
+const RAR3_LEN_BITS: [u64; 28] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
+const RAR3_SHORT_BASE: [u64; 8] = [0, 4, 8, 16, 32, 64, 128, 192]
+const RAR3_SHORT_BITS: [u64; 8] = [2, 2, 3, 4, 5, 6, 6, 6]
+
+@derive(Copy, Eq)
+enum Rar3Kind { Calls, CallsAndJumps, Itanium, Delta, Rgb, Audio }
+
+struct Rar3Program { kind: Rar3Kind, size: u64 }
+
+@derive(Copy)
+struct Rar3Filter { program: u64, start: u64, size: u64, r0: u32, r1: u32 }
+
+struct Rar3 {
+    levels: [u8; 404]
+    main: HighCodes
+    offs: HighCodes
+    lows: HighCodes
+    lens: HighCodes
+    old: [u64; 4]
+    last_len: u64
+    last_dist: u64
+    low_last: u64
+    low_again: u64
+    in_block: bool
+    is_ppm: bool
+    ppm: Ppmd
+    escape: u8
+    programs: Vec<Rar3Program>
+    last_program: u64
+    filters: Vec<Rar3Filter>
+    scratch: Vec<u8>
+}
+
+fn Rar3.new() -> Rar3 {
+    Rar3 { levels: [0; 404], main: HighCodes.empty(), offs: HighCodes.empty(), lows: HighCodes.empty(), lens: HighCodes.empty(), old: [0; 4], last_len: 0, last_dist: 0, low_last: 0, low_again: 0, in_block: false, is_ppm: false, ppm: Ppmd.new(true), escape: 2, programs: [], last_program: 0, filters: [], scratch: [] }
+}
+
+/// Unpacks a member. `more` tells that a member follows which goes on where this one ends.
+fn Rar3.unpack(mut d: Rar3, src: [u8], size: u64, solid: bool, more: bool, mut w: Window, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    if !solid {
+        d.levels = [0; 404]
+        d.old = [0; 4]
+        d.last_len = 0
+        d.last_dist = 0
+        d.low_last = 0
+        d.low_again = 0
+        d.in_block = false
+        d.is_ppm = false
+        d.escape = 2
+        d.programs.clear()
+        d.last_program = 0
+    }
+    d.filters.clear()
+    w.sent = w.at
+    let start = w.position()
+    let limit = start + size
+    let b = HighBits.new(0)
+    // (a PPMd block that goes on keeps its range coder and reads on from here)
+    d.ppm.at = 0
+    while w.position() < limit {
+        if !d.in_block {
+            d.read_tables(src, mut b)?
+            d.in_block = true
+        }
+        w.make_room()
+        let stop = std.num.min<u64>(limit, std.num.min<u64>(w.gone + w.end(), w.position() + 1048576))
+        if d.is_ppm { d.run_ppm(src, mut b, mut w, stop, limit)? } else { d.run_lz(src, mut b, mut w, stop, limit)? }
+        if b.past(src) { fail ArchiveFault.NotRead }
+        d.send(mut w, start, limit, { x => sink(x) })?
+    }
+    if more { d.end_member(src, mut b) }
+    if d.filters.len() > 0 || w.sent != w.at { fail ArchiveFault.NotRead }
+}
+
+/// Reads the mark that ends a member, which tells whether its tables hold for the next one.
+fn Rar3.end_member(mut d: Rar3, src: [u8], mut b: HighBits) {
+    if !d.in_block { return }
+    if d.is_ppm {
+        d.in_block = try {
+            !(d.ppm.decode(src)? == d.escape && { let n = d.ppm.decode(src)?; n == 0 || n == 2 })
+        } catch { _e => false }
+        return
+    }
+    b.fill(src)
+    if d.main.next(mut b) == 256 { d.in_block = if b.take(1) != 0 { false } else { b.take(1) == 0 } }
+}
+
+fn Rar3.read_tables(mut d: Rar3, src: [u8], mut b: HighBits) fails { ArchiveFault } {
+    b = HighBits.new((b.position() + 7) / 8)
+    if b.at >= src.len { fail ArchiveFault.NotRead }
+    if src[b.at] & 0x80 != 0 {
+        d.is_ppm = true
+        d.start_ppm(src, b.at)?
+        return
+    }
+    d.is_ppm = false
+    let head = b.read(src, 2)
+    d.low_last = 0
+    d.low_again = 0
+    if head & 1 == 0 { d.levels = [0; 404] }
+    let level: [u8; 20] = [0; 20]
+    let i: u64 = 0
+    while i < 20 {
+        let v = b.read(src, 4)
+        if v == 15 {
+            let n = b.read(src, 4)
+            if n > 0 {
+                i += n + 2
+                continue
+            }
+        }
+        level[i] = v.to_u8()
+        i += 1
+    }
+    let Some(lh) = HighCodes.new(level) else { fail ArchiveFault.NotRead }
+    let new: [u8; 404] = [0; 404]
+    let p: u64 = 0
+    while p < RAR3_TABLE {
+        b.fill(src)
+        let sym = lh.next(mut b)
+        if sym < 16 {
+            new[p] = (d.levels[p] + sym.to_u8()) & 15
+            p += 1
+            continue
+        }
+        if sym > 19 || sym < 18 && p == 0 { fail ArchiveFault.NotRead }
+        let n = if sym & 1 == 0 { 3 + b.take(3) } else { 11 + b.take(7) }
+        let to = std.num.min<u64>(p + n, RAR3_TABLE)
+        if sym < 18 { for k in p..to { new[k] = new[p - 1] } }
+        p = to
+    }
+    if b.past(src) { fail ArchiveFault.NotRead }
+    d.levels = new
+    let l: [u8] = new
+    let Some(main) = HighCodes.new(l[0..299]) else { fail ArchiveFault.NotRead }
+    let Some(offs) = HighCodes.new(l[299..359]) else { fail ArchiveFault.NotRead }
+    let Some(lows) = HighCodes.new(l[359..376]) else { fail ArchiveFault.NotRead }
+    let Some(lens) = HighCodes.new(l[376..404]) else { fail ArchiveFault.NotRead }
+    d.main = main
+    d.offs = offs
+    d.lows = lows
+    d.lens = lens
+}
+
+fn Rar3.start_ppm(mut d: Rar3, src: [u8], from: u64) fails { ArchiveFault } {
+    let at = from
+    let flags = src[at]
+    at += 1
+    let megabytes: u64 = 0
+    if flags & 0x20 != 0 {
+        if at >= src.len { fail ArchiveFault.NotRead }
+        megabytes = src[at].to_u64() + 1
+        at += 1
+    }
+    if flags & 0x40 != 0 {
+        if at >= src.len { fail ArchiveFault.NotRead }
+        d.escape = src[at]
+        at += 1
+    }
+    d.ppm.start_range(src, at)?
+    if megabytes > 0 {
+        let order = (flags & 31).to_u32() + 1
+        if order > 16 { order = 16 + (order - 16) * 3 }
+        d.ppm.init(megabytes << 20, order)?
+    } else if !d.ppm.ready {
+        fail ArchiveFault.NotRead
+    }
+}
+
+fn Rar3.read_length(mut d: Rar3, src: [u8], mut b: HighBits, base: u64) -> u64 fails { ArchiveFault } {
+    b.fill(src)
+    let slot = d.lens.next(mut b)
+    if slot >= 28 { fail ArchiveFault.NotRead }
+    RAR3_LEN_BASE[slot] + base + b.take(RAR3_LEN_BITS[slot])
+}
+
+/// Two slots for each number of bits up to 15, then more of them with 16 and with 18.
+@inline
+@overflow(wrap)
+fn rar3_distance(slot: u64) -> (u64, u64) {
+    if slot < 4 { return (slot, 0) }
+    if slot < 34 {
+        let n = (slot >> 1) - 1
+        return ((2 | (slot & 1)) << n, n)
+    }
+    if slot < 48 { return ((slot - 32) << 16, 16) }
+    ((slot - 44) << 18, 18)
+}
+
+fn Rar3.read_distance(mut d: Rar3, src: [u8], mut b: HighBits) -> u64 fails { ArchiveFault } {
+    b.fill(src)
+    let slot = d.offs.next(mut b)
+    if slot >= 60 { fail ArchiveFault.NotRead }
+    let (base, n) = rar3_distance(slot)
+    let dist = base + 1
+    if n == 0 { return dist }
+    if slot <= 9 { return dist + b.take(n) }
+    if n > 4 { dist += b.take(n - 4) << 4 }
+    if d.low_again > 0 {
+        d.low_again -= 1
+        return dist + d.low_last
+    }
+    b.fill(src)
+    let low = d.lows.next(mut b)
+    if low == 16 {
+        d.low_again = 15
+        return dist + d.low_last
+    }
+    if low > 16 { fail ArchiveFault.NotRead }
+    d.low_last = low
+    dist + low
+}
+
+fn Rar3.keep_distance(mut d: Rar3, dist: u64, len: u64) {
+    d.old = [dist, d.old[0], d.old[1], d.old[2]]
+    d.last_dist = dist
+    d.last_len = len
+}
+
+fn Rar3.repeat(d: Rar3, mut w: Window, dist: u64, len: u64, limit: u64) fails { ArchiveFault } {
+    if dist == 0 || dist > w.at || len > limit - w.position() { fail ArchiveFault.NotRead }
+    let out: [u8] = w.buf.view_of_mut()
+    copy_back(mut out, w.at, dist, len)
+    w.at += len
+}
+
+fn Rar3.run_lz(mut d: Rar3, src: [u8], mut b: HighBits, mut w: Window, stop: u64, limit: u64) fails { ArchiveFault } {
+    while w.position() < stop {
+        b.fill(src)
+        let sym = d.main.next(mut b)
+        if sym < 256 {
+            w.buf[w.at] = sym.to_u8()
+            w.at += 1
+            continue
+        }
+        if sym == 256 {
+            if b.take(1) == 0 { fail ArchiveFault.NotRead }
+            d.in_block = false
+            return
+        }
+        if sym == 257 {
+            let first = b.read(src, 8)
+            let n = (first & 7) + 1
+            if n == 7 { n = b.read(src, 8) + 7 } else if n == 8 { n = b.read(src, 16) }
+            let code: Vec<u8> = []
+            for _i in 0..n { code.push(b.read(src, 8).to_u8()) }
+            d.read_filter(first, code.view_of(), w.position())?
+            continue
+        }
+        if sym == 258 {
+            if d.last_len > 0 { d.repeat(mut w, d.last_dist, d.last_len, limit)? }
+            continue
+        }
+        if sym < 263 {
+            let i = sym - 259
+            let dist = d.old[i]
+            let len = d.read_length(src, mut b, 2)?
+            while i > 0 {
+                d.old[i] = d.old[i - 1]
+                i -= 1
+            }
+            d.old[0] = dist
+            d.last_dist = dist
+            d.last_len = len
+            d.repeat(mut w, dist, len, limit)?
+            continue
+        }
+        if sym < 271 {
+            let i = sym - 263
+            let dist = RAR3_SHORT_BASE[i] + 1 + b.take(RAR3_SHORT_BITS[i])
+            d.keep_distance(dist, 2)
+            d.repeat(mut w, dist, 2, limit)?
+            continue
+        }
+        if sym > 298 { fail ArchiveFault.NotRead }
+        let len = RAR3_LEN_BASE[sym - 271] + 3 + b.take(RAR3_LEN_BITS[sym - 271])
+        let dist = d.read_distance(src, mut b)?
+        if dist >= 0x2000 { len += 1 }
+        if dist >= 0x40000 { len += 1 }
+        d.keep_distance(dist, len)
+        d.repeat(mut w, dist, len, limit)?
+    }
+}
+
+fn Rar3.run_ppm(mut d: Rar3, src: [u8], mut b: HighBits, mut w: Window, stop: u64, limit: u64) fails { ArchiveFault } {
+    while w.position() < stop {
+        let c = d.ppm.decode(src)?
+        if c != d.escape {
+            w.buf[w.at] = c
+            w.at += 1
+            continue
+        }
+        match d.ppm.decode(src)? {
+            0 => {
+                d.in_block = false
+                b = HighBits.new(d.ppm.at)
+                return
+            }
+            1 => {
+                w.buf[w.at] = c
+                w.at += 1
+            }
+            3 => {
+                let first = d.ppm.decode(src)?.to_u64()
+                let n = (first & 7) + 1
+                if n == 7 {
+                    n = d.ppm.decode(src)?.to_u64() + 7
+                } else if n == 8 {
+                    n = d.ppm.decode(src)?.to_u64() << 8
+                    n |= d.ppm.decode(src)?.to_u64()
+                }
+                let code: Vec<u8> = []
+                for _i in 0..n { code.push(d.ppm.decode(src)?) }
+                d.read_filter(first, code.view_of(), w.position())?
+            }
+            4 => {
+                let dist: u64 = 0
+                for _i in 0..3 { dist = (dist << 8) | d.ppm.decode(src)?.to_u64() }
+                let len = d.ppm.decode(src)?.to_u64() + 32
+                d.repeat(mut w, dist + 2, len, limit)?
+            }
+            5 => {
+                let len = d.ppm.decode(src)?.to_u64() + 4
+                d.repeat(mut w, 1, len, limit)?
+            }
+            _ => fail ArchiveFault.NotRead
+        }
+    }
+    if d.ppm.at > src.len + 4 { fail ArchiveFault.NotRead }
+}
+
+/// A number of the record of a filter: two bits tell how it is written.
+fn rar3_number(src: [u8], mut b: HighBits) -> u32 fails { ArchiveFault } {
+    if b.position() > src.len * 8 { fail ArchiveFault.NotRead }
+    let v = match b.read(src, 2) {
+        0 => b.read(src, 4)
+        1 => {
+            let hi = b.read(src, 8)
+            if hi >= 16 { hi } else { 0xffffff00 | (hi << 4) | b.read(src, 4) }
+        }
+        2 => b.read(src, 16)
+        _ => b.read(src, 32)
+    }
+    v.to_u32()
+}
+
+fn Rar3.read_filter(mut d: Rar3, first: u64, record: [u8], place: u64) fails { ArchiveFault } {
+    let b = HighBits.new(0)
+    let at = d.last_program
+    if first & 0x80 != 0 {
+        at = rar3_number(record, mut b)?.to_u64()
+        if at == 0 {
+            d.programs.clear()
+            d.filters.clear()
+        } else {
+            at -= 1
+        }
+    }
+    if at > d.programs.len() || at >= 1024 || d.filters.len() >= 1024 { fail ArchiveFault.NotRead }
+    d.last_program = at
+    let is_new = at == d.programs.len()
+    let start = place + rar3_number(record, mut b)?.to_u64()
+    if first & 0x40 != 0 { start += 258 }
+    let size: u64 = if is_new { 0 } else { d.programs[at].size }
+    if first & 0x20 != 0 { size = rar3_number(record, mut b)?.to_u64() }
+    if size > 0x100000 { fail ArchiveFault.NotRead }
+    let r: [u32; 7] = [0; 7]
+    if first & 0x10 != 0 {
+        let mask = b.read(record, 7)
+        for i in 0..7 { if (mask >> i) & 1 != 0 { r[i] = rar3_number(record, mut b)? } }
+    }
+    if is_new {
+        let n = rar3_number(record, mut b)?.to_u64()
+        if n == 0 || n >= 0x10000 { fail ArchiveFault.NotRead }
+        let code: Vec<u8> = []
+        for _i in 0..n { code.push(b.read(record, 8).to_u8()) }
+        let kind: Rar3Kind = match std.hash.crc32(code.view_of()) {
+            0xad576887 => .Calls
+            0x3cd7e57e => .CallsAndJumps
+            0x3769893f => .Itanium
+            0x0e06077d => .Delta
+            0x1c2c5dc8 => .Rgb
+            0xbc85e701 => .Audio
+            _ => fail ArchiveFault.NotRead
+        }
+        d.programs.push(Rar3Program { kind, size })
+    } else {
+        d.programs[at].size = size
+    }
+    d.filters.push(Rar3Filter { program: at, start, size, r0: r[0], r1: r[1] })
+}
+
+/// Hands over what no filter waits for. Several filters may work on the same piece, one after the other.
+fn Rar3.send(mut d: Rar3, mut w: Window, start: u64, limit: u64, sink: |[u8]| -> bool) fails { ArchiveFault } {
+    while d.filters.len() > 0 {
+        let f = d.filters[0]
+        if f.start < w.gone + w.sent || f.start + f.size > limit { fail ArchiveFault.NotRead }
+        let to = std.num.min<u64>(f.start, w.position()) - w.gone
+        if to > w.sent {
+            if !sink(w.buf.view_of()[w.sent..to]) { fail ArchiveFault.Stopped }
+            w.sent = to
+        }
+        if f.start + f.size > w.position() { return }
+        d.scratch.clear()
+        d.scratch.push_bytes(w.buf.view_of()[to..to + f.size])
+        loop {
+            let g = d.filters[0]
+            if g.program >= d.programs.len() { fail ArchiveFault.NotRead }
+            undo_rar3_filter(mut d.scratch, d.programs[g.program].kind, (f.start - start).to_u32(), g.r0.to_u64(), g.r1.to_u64())?
+            d.drop_filter()
+            if d.filters.len() == 0 || d.filters[0].start != f.start || d.filters[0].size != f.size { break }
+        }
+        if !sink(d.scratch.view_of()) { fail ArchiveFault.Stopped }
+        w.sent = to + f.size
+    }
+    if !w.send({ x => sink(x) }) { fail ArchiveFault.Stopped }
+}
+
+@overflow(wrap)
+fn undo_rar3_filter(mut data: Vec<u8>, kind: Rar3Kind, place: u32, r0: u64, r1: u64) fails { ArchiveFault } {
+    match kind {
+        .Delta => {
+            if r0 == 0 || r0 > 1024 { fail ArchiveFault.NotRead }
+            data = undo_rar_delta(data.view_of(), r0)
+        }
+        .Rgb => {
+            if r0 < 3 || r1 > 2 { fail ArchiveFault.NotRead }
+            data = undo_rar_rgb(data.view_of(), r0 - 3, r1)
+        }
+        .Audio => {
+            if r0 == 0 || r0 > 128 { fail ArchiveFault.NotRead }
+            data = undo_rar_audio(data.view_of(), r0)
+        }
+        .Itanium => {
+            if data.len() <= 21 { return }
+            let b: [u8] = data.view_of_mut()
+            let i: u64 = 0
+            let off = place >> 4
+            while i + 21 < b.len {
+                let mask = (0x334b0000u32 >> (b[i] & 0x1e).to_u32()) & 3
+                if mask != 0 {
+                    mask += 1
+                    while mask <= 4 {
+                        let p = i + mask.to_u64() * 5 - 8
+                        if (b[p + 3] >> mask.to_u8()) & 15 == 5 {
+                            let raw = std.bytes.load_u32_le(b, p)
+                            let v = ((raw >> mask) - off) & 0xfffff
+                            std.bytes.store_u32_le_slice(mut b, p, (raw & ~(0xfffffu32 << mask)) | (v << mask))
+                        }
+                        mask += 1
+                    }
+                }
+                i += 16
+                off += 1
+            }
+        }
+        _ => {
+            if data.len() <= 4 { return }
+            let b: [u8] = data.view_of_mut()
+            let mask: u8 = if kind == .CallsAndJumps { 0xfe } else { 0xff }
+            let i: u64 = 0
+            while i < b.len - 4 {
+                if b[i] & mask != 0xe8 {
+                    i += 1
+                    continue
+                }
+                let offset = place + i.to_u32() + 1
+                let v = std.bytes.load_u32_le(b, i + 1)
+                if v < 0x1000000 {
+                    std.bytes.store_u32_le_slice(mut b, i + 1, v - offset)
+                } else if v & 0x80000000 != 0 && (v + offset) & 0x80000000 == 0 {
+                    std.bytes.store_u32_le_slice(mut b, i + 1, v + 0x1000000)
+                }
+                i += 5
+            }
+        }
+    }
+}
+
+@inline fn apart(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+@overflow(wrap)
+fn undo_rar_rgb(data: [u8], width: u64, red: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(data.len, 0u8)
+    let from: u64 = 0
+    for c in 0..3 {
+        let v: u8 = 0
+        let i: u64 = c
+        while i < data.len {
+            let guess = v
+            if i >= width + 3 {
+                let up = out[i - width]
+                let corner = out[i - width - 3]
+                let p = v.to_i32() + up.to_i32() - corner.to_i32()
+                let a = apart(p, v.to_i32())
+                let b = apart(p, up.to_i32())
+                let d = apart(p, corner.to_i32())
+                guess = if a <= b && a <= d { v } else if b <= d { up } else { corner }
+            }
+            v = guess - data[from]
+            out[i] = v
+            from += 1
+            i += 3
+        }
+    }
+    let i = red
+    while i + 2 < data.len {
+        let g = out[i + 1]
+        out[i] = out[i] + g
+        out[i + 2] = out[i + 2] + g
+        i += 3
+    }
+    out
+}
+
+@inline @overflow(wrap) fn signed_byte(b: u8) -> i32 { if b < 128 { b.to_i32() } else { b.to_i32() - 256 } }
+
+@overflow(wrap)
+fn undo_rar_audio(data: [u8], channels: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(data.len, 0u8)
+    let from: u64 = 0
+    for c in 0..channels {
+        let before: u8 = 0
+        let delta: i32 = 0
+        let d1: i32 = 0
+        let d2: i32 = 0
+        let k1: i32 = 0
+        let k2: i32 = 0
+        let k3: i32 = 0
+        let off: [i32; 7] = [0; 7]
+        let count: u32 = 0
+        let i = c
+        while i < data.len {
+            let d3 = d2
+            d2 = delta - d1
+            d1 = delta
+            let guess = ((8 * before.to_i32() + k1 * d1 + k2 * d2 + k3 * d3) >> 3) & 255
+            let got = data[from]
+            from += 1
+            let v = guess.to_u8() - got
+            out[i] = v
+            delta = signed_byte(v - before)
+            before = v
+            let d = signed_byte(got) << 3
+            off[0] += apart(d, 0)
+            off[1] += apart(d, d1)
+            off[2] += apart(d, 0 - d1)
+            off[3] += apart(d, d2)
+            off[4] += apart(d, 0 - d2)
+            off[5] += apart(d, d3)
+            off[6] += apart(d, 0 - d3)
+            if count & 31 == 0 {
+                let best: u64 = 0
+                for k in 1..7 { if off[k] < off[best] { best = k } }
+                off = [0; 7]
+                if best == 1 && k1 >= -16 { k1 -= 1 }
+                if best == 2 && k1 < 16 { k1 += 1 }
+                if best == 3 && k2 >= -16 { k2 -= 1 }
+                if best == 4 && k2 < 16 { k2 += 1 }
+                if best == 5 && k3 >= -16 { k3 -= 1 }
+                if best == 6 && k3 < 16 { k3 += 1 }
+            }
+            count += 1
+            i += channels
+        }
+    }
+    out
+}
+
+fn Rar3.drop_filter(mut d: Rar3) {
+    d.filters.copy_within(0, 1, d.filters.len() - 1)
+    d.filters.truncate(d.filters.len() - 1)
+}
