@@ -3082,8 +3082,12 @@ static uint64_t blood_ui_poll_impl(
                     } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged
                                || t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp) {
                         bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
+                        // opah: the thumb buttons go back and forward, as Alt+Left and Alt+Right do.
+                        if (t == NSEventTypeOtherMouseDown && dst->metal_view && (e.buttonNumber == 3 || e.buttonNumber == 4)) {
+                            inbox_push(dst, (HostEvent){ .kind = 7u, .mods = UI_MOD_OPT, .a = e.buttonNumber == 4 ? UI_KEY_RIGHT : UI_KEY_LEFT, .t_ns = ts });
+                        }
                         // opah: the other two buttons, with the button in bits 16 and 17 as the hosts of Linux send it.
-                        if (dst->metal_view && !(has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow))) && (e.type != NSEventTypeOtherMouseDown || e.buttonNumber == 2)) {
+                        if (dst->metal_view && !(has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow))) && ((t != NSEventTypeOtherMouseDown && t != NSEventTypeOtherMouseUp) || e.buttonNumber == 2)) {
                             NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
                             bool down = t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown;
                             uint32_t button = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp) ? 2u : 1u;

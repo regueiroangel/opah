@@ -1280,6 +1280,22 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
+        // opah: the thumb buttons go back and forward, as Alt+Left and Alt+Right do.
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONDBLCLK: {
+            (void)push_event_shell(s, (HostEvent){
+                .kind = EV_KEY,
+                .mods = UI_MOD_OPT,
+                .a = GET_XBUTTON_WPARAM(wp) == XBUTTON2 ? UI_KEY_RIGHT : UI_KEY_LEFT,
+                .t_ns = mono_ns(),
+            });
+            return TRUE;
+        }
+
+        // TRUE here too keeps Windows from sending the same press again as a command.
+        case WM_XBUTTONUP:
+            return TRUE;
+
         case WM_MOUSEWHEEL: {
             short delta = (short)HIWORD(wp);
             double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;

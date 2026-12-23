@@ -71,7 +71,7 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
 \ No newline at end of file
 --- a/pkg/ui/linux/shell_linux.c
 +++ b/pkg/ui/linux/shell_linux.c
-@@ -291,6 +291,12 @@
+@@ -291,6 +291,17 @@
      push(s, (HostEvent){ .kind = kind, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
  }
  
@@ -81,10 +81,15 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
 +    push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
 +}
 +
++// opah: the thumb buttons go back and forward, as Alt+Left and Alt+Right do; the program has one way to do each.
++UI_LINUX_INTERNAL void push_side_button(LinuxShell *s, bool forward) {
++    push(s, (HostEvent){ .kind = EV_KEY, .mods = MOD_ALT, .a = forward ? UI_KEY_RIGHT : UI_KEY_LEFT, .t_ns = mono_ns() });
++}
++
  UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
      return (s && s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
  }
-@@ -680,7 +686,8 @@
+@@ -680,7 +691,8 @@
      } else {
          const char *wl = getenv("WAYLAND_DISPLAY");
          const char *x = getenv("DISPLAY");
@@ -94,7 +99,7 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
          if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
      }
      if (!ok) {
-@@ -1542,6 +1549,24 @@
+@@ -1542,6 +1554,24 @@
      return ui_gpu_save_png(s->gpu, cpath) ? 1u : 0u;
  }
  
@@ -602,16 +607,18 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
  // GPU (wgpu_linux.c, for shell_linux.c): instanced quads, glyphs, strokes and images through the
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
-@@ -465,7 +465,7 @@
+@@ -465,7 +465,9 @@
      (void)p; (void)t;
      LinuxShell *s = d;
      if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
 -    if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
 +    if (button >= 0x110u && button <= 0x112u) push_button(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y, button - 0x110u);
++    // opah: mice name the thumb buttons BTN_SIDE and BTN_EXTRA, some BTN_BACK and BTN_FORWARD.
++    else if (button >= 0x113u && button <= 0x116u && state == WL_POINTER_BUTTON_STATE_PRESSED) push_side_button(s, button == 0x114u || button == 0x115u);
  }
  // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
  static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
-@@ -473,7 +473,7 @@
+@@ -473,7 +475,7 @@
      LinuxShell *s = d;
      if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
      double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
@@ -620,7 +627,7 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
  }
  static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
  static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
-@@ -583,9 +583,11 @@
+@@ -583,9 +585,11 @@
      s->pending_w = w;
      s->pending_h = h;
      s->pending_full = false;
@@ -632,7 +639,7 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
      }
  }
  static void top_close(void *d, struct xdg_toplevel *t) {
-@@ -1223,3 +1225,26 @@
+@@ -1223,3 +1227,26 @@
  #else
  typedef int ui_linux_wayland_stub_t;
  #endif
@@ -774,7 +781,7 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
      s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, s->scale);
      s->kind = UI_SURFACE_XCB;
      return s->gpu != NULL;
-@@ -1137,10 +1158,11 @@
+@@ -1137,10 +1158,14 @@
          } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
              if (!s->ignores_mouse) {
                  const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
@@ -783,13 +790,16 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
 +                if (bp->detail >= 1 && bp->detail <= 3) {
 +                    uint32_t which = bp->detail == 1 ? 0u : bp->detail == 3 ? 1u : 2u;
 +                    push_button(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s), which);
++                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 8 || bp->detail == 9)) {
++                    // opah: the thumb buttons.
++                    push_side_button(s, bp->detail == 9);
                  } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
 -                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
 +                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = s->xkb_st ? xkb_mods(s->xkb_st) & 0xFu : 0u, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
                  }
              }
          } else if (type == XCB_SELECTION_CLEAR) {
-@@ -1463,6 +1485,51 @@
+@@ -1463,6 +1488,51 @@
      xcb_flush(s->xcb);
  }
  
@@ -853,7 +863,7 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
                  .a = (int32_t)lround(pt.x * inv_ui * 16.0),
                  .b = (int32_t)lround(pt.y * inv_ui * 16.0),
                  .t_ns = shell_now_ns(s),
-@@ -3078,8 +3079,19 @@
+@@ -3078,8 +3079,23 @@
                                  .t_ns = ts,
                              });
                          }
@@ -861,8 +871,12 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
 +                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged
 +                               || t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp) {
                          bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
++                        // opah: the thumb buttons go back and forward, as Alt+Left and Alt+Right do.
++                        if (t == NSEventTypeOtherMouseDown && dst->metal_view && (e.buttonNumber == 3 || e.buttonNumber == 4)) {
++                            inbox_push(dst, (HostEvent){ .kind = 7u, .mods = UI_MOD_OPT, .a = e.buttonNumber == 4 ? UI_KEY_RIGHT : UI_KEY_LEFT, .t_ns = ts });
++                        }
 +                        // opah: the other two buttons, with the button in bits 16 and 17 as the hosts of Linux send it.
-+                        if (dst->metal_view && !(has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow))) && (e.type != NSEventTypeOtherMouseDown || e.buttonNumber == 2)) {
++                        if (dst->metal_view && !(has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow))) && ((t != NSEventTypeOtherMouseDown && t != NSEventTypeOtherMouseUp) || e.buttonNumber == 2)) {
 +                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
 +                            bool down = t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown;
 +                            uint32_t button = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp) ? 2u : 1u;
@@ -874,7 +888,7 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
                          if (!over_overlay) {
                              end_shell_borrow(dst);
                              dst = NULL;
-@@ -6373,3 +6385,29 @@
+@@ -6373,3 +6389,29 @@
  
  uint64_t blood_ui_capabilities(void) { return UI_CAP_MAC_ALL; }
  uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mono_ns(); }
@@ -932,7 +946,7 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
  #include <dwmapi.h>
  #include <imm.h>
  #include <math.h>
-@@ -1259,6 +1260,26 @@
+@@ -1259,6 +1260,42 @@
              return 0;
          }
  
@@ -956,10 +970,26 @@ The changes to Blood 0.0.19's pkg/ui (commit 021e330). Tests, Android and other 
 +            return 0;
 +        }
 +
++        // opah: the thumb buttons go back and forward, as Alt+Left and Alt+Right do.
++        case WM_XBUTTONDOWN:
++        case WM_XBUTTONDBLCLK: {
++            (void)push_event_shell(s, (HostEvent){
++                .kind = EV_KEY,
++                .mods = UI_MOD_OPT,
++                .a = GET_XBUTTON_WPARAM(wp) == XBUTTON2 ? UI_KEY_RIGHT : UI_KEY_LEFT,
++                .t_ns = mono_ns(),
++            });
++            return TRUE;
++        }
++
++        // TRUE here too keeps Windows from sending the same press again as a command.
++        case WM_XBUTTONUP:
++            return TRUE;
++
          case WM_MOUSEWHEEL: {
              short delta = (short)HIWORD(wp);
              double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;
-@@ -3612,3 +3633,34 @@
+@@ -3612,3 +3649,34 @@
  uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
      return ui_win_clipboard_set_utf8(host, text, len) ? 1 : 0;
  }
