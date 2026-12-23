@@ -1,0 +1,37 @@
+name: Something is wrong
+description: Opah does not do what it should
+labels: [bug]
+body:
+  - type: checkboxes
+    attributes:
+      label: Lost files
+      options:
+        - label: Files were lost, damaged or replaced without asking
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what came instead. A picture or a small file that shows it helps.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `opah --version` prints, or the commit you built
+      placeholder: opah 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Fedora 45, GNOME 51, Wayland, Intel graphics
+    validations:
+      required: true
+  - type: textarea
+    id: said
+    attributes:
+      label: What it wrote
+      description: Start `opah` from a terminal, do it again, and paste what appears. Take out names you want to keep private.
+      render: text

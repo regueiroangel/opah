@@ -1,0 +1,19 @@
+name: An idea
+description: Something Opah could do, or do better
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: What is known to be missing is in [docs/status.md](https://github.com/regueiroangel/opah/blob/main/docs/status.md).
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: The task, before the solution. How do you do it today?
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How it could work
+      description: If you know another program that does it well, name it.

@@ -1,0 +1,129 @@
+# Linux and macOS build and test on their own systems. The Windows program is built on Linux with clang and mingw-w64, and tried on Windows.
+# A tag such as v0.1.0 also makes a draft of a release with the programs in it.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  BLOOD_VERSION: 0.0.19
+  BLOOD_INSTALL: https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      CLANG: clang-19
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends git clang-19 unzip ffmpeg poppler-utils desktop-file-utils appstream \
+            libwayland-dev wayland-protocols libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libxcb-xkb-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev
+          curl -fsSL "$BLOOD_INSTALL" | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: desktop-file-validate data/opah.desktop && appstreamcli validate --no-net data/*.metainfo.xml
+      - run: tools/fetch.sh
+      - run: tools/build.sh
+      - name: One version everywhere
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
+          test "$(build/opah --version)" = "opah $version"
+          grep -q "release version=\"$version\"" data/*.metainfo.xml
+          grep -q "^## \[$version\]" CHANGELOG.md
+      - run: . ./env.sh && blood test
+      - run: tools/check_files.sh build/opah "$RUNNER_TEMP/work" /dev/shm
+      - name: Package
+        run: |
+          DESTDIR=$PWD/package PREFIX=/opah tools/install.sh
+          tar -C package -czf opah-linux-x86_64.tar.gz opah
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opah-linux-x86_64
+          path: opah-linux-x86_64.tar.gz
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Blood
+        run: |
+          curl -fsSL "$BLOOD_INSTALL" | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: tools/fetch.sh
+      - run: mkdir -p build && blood build opah.main -o build/opah
+      - run: blood test
+      - run: build/opah --version
+      - name: Package
+        run: |
+          mkdir opah && cp build/opah LICENSE THIRD-PARTY-NOTICES.md pkg/LICENSE-* opah/
+          tar -czf opah-macos-arm64.tar.gz opah
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opah-macos-arm64
+          path: opah-macos-arm64.tar.gz
+
+  windows:
+    runs-on: ubuntu-24.04
+    container: fedora:45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        run: |
+          dnf -qy install git clang lld curl tar gzip zip findutils diffutils ucrt64-headers ucrt64-crt ucrt64-winpthreads-static mingw64-gcc
+          curl -fsSL "$BLOOD_INSTALL" | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: tools/fetch.sh --packages
+      - run: tools/windows/cross.sh
+      - name: Package
+        run: |
+          mkdir opah && cp build/windows/*.exe LICENSE THIRD-PARTY-NOTICES.md pkg/LICENSE-* opah/
+          zip -qr opah-windows-x86_64.zip opah
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opah-windows-x86_64
+          path: opah-windows-x86_64.zip
+
+  windows-try:
+    needs: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: opah-windows-x86_64
+          path: program
+      - run: Expand-Archive program/opah-windows-x86_64.zip program
+        shell: pwsh
+      - run: tools/windows/try.ps1 program/opah/opah-cli.exe
+        shell: pwsh
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, windows-try]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: programs
+          merge-multiple: true
+      - name: Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd programs && sha256sum -- * > SHA256SUMS.txt)
+          awk -v v="${TAG#v}" '/^## \[/ { on = index($0, "[" v "]") } on && !/^## \[/ && !/^\[/' CHANGELOG.md > notes.md
+          gh release create "$TAG" --draft --title "Opah ${TAG#v}" --notes-file notes.md programs/*
