@@ -297,6 +297,11 @@ UI_LINUX_INTERNAL void push_button(LinuxShell *s, uint32_t kind, double x_pt, do
     push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
 }
 
+// opah: the thumb buttons go back and forward, as Alt+Left and Alt+Right do; the program has one way to do each.
+UI_LINUX_INTERNAL void push_side_button(LinuxShell *s, bool forward) {
+    push(s, (HostEvent){ .kind = EV_KEY, .mods = MOD_ALT, .a = forward ? UI_KEY_RIGHT : UI_KEY_LEFT, .t_ns = mono_ns() });
+}
+
 UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
     return (s && s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
 }

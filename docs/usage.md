@@ -18,6 +18,7 @@ Start it with a folder, or with nothing for the start page. From a terminal `opa
 |---|---|
 | `Enter`, `Backspace` or `Alt+Up` | open, up one level |
 | `Alt+Left`, `Alt+Right`, `Alt+Home` | back, forward, start page |
+| The back and forward buttons of the mouse | back, forward |
 | `Ctrl+L` | type a path; `~`, `..` and `sftp://` work |
 | `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab` | new tab, close it, next tab |
 | `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+D` | copy, cut, paste, duplicate |

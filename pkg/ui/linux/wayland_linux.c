@@ -466,6 +466,8 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
     if (button >= 0x110u && button <= 0x112u) push_button(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y, button - 0x110u);
+    // opah: mice name the thumb buttons BTN_SIDE and BTN_EXTRA, some BTN_BACK and BTN_FORWARD.
+    else if (button >= 0x113u && button <= 0x116u && state == WL_POINTER_BUTTON_STATE_PRESSED) push_side_button(s, button == 0x114u || button == 0x115u);
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {

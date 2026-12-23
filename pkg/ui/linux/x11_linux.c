@@ -1161,6 +1161,9 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 if (bp->detail >= 1 && bp->detail <= 3) {
                     uint32_t which = bp->detail == 1 ? 0u : bp->detail == 3 ? 1u : 2u;
                     push_button(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s), which);
+                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 8 || bp->detail == 9)) {
+                    // opah: the thumb buttons.
+                    push_side_button(s, bp->detail == 9);
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = s->xkb_st ? xkb_mods(s->xkb_st) & 0xFu : 0u, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
                 }
