@@ -38,20 +38,20 @@ pub struct SevenArchive {
 /// Reads the headers, and stops at the first thing that is not there.
 struct SevenReader { data: Vec<u8>, at: u64 }
 
-fn SevenReader.byte(mut r: SevenReader) -> u8 fails { ArchiveFault } {
-    if r.at >= r.data.len() { fail ArchiveFault.NotRead }
+fn SevenReader.byte(mut r: SevenReader) -> u8 fails { opah.codecs.ArchiveFault } {
+    if r.at >= r.data.len() { fail opah.codecs.ArchiveFault.NotRead }
     r.at += 1
     r.data[r.at - 1]
 }
 
-fn SevenReader.bytes(mut r: SevenReader, n: u64) -> Vec<u8> fails { ArchiveFault } {
-    if n > r.data.len() - r.at { fail ArchiveFault.NotRead }
+fn SevenReader.bytes(mut r: SevenReader, n: u64) -> Vec<u8> fails { opah.codecs.ArchiveFault } {
+    if n > r.data.len() - r.at { fail opah.codecs.ArchiveFault.NotRead }
     r.at += n
     r.data.view_of()[r.at - n..r.at].to_vec()
 }
 
 /// A number whose first byte tells how many follow.
-fn SevenReader.number(mut r: SevenReader) -> u64 fails { ArchiveFault } {
+fn SevenReader.number(mut r: SevenReader) -> u64 fails { opah.codecs.ArchiveFault } {
     let first = r.byte()?.to_u64()
     let v: u64 = 0
     let mask: u64 = 0x80
@@ -64,13 +64,13 @@ fn SevenReader.number(mut r: SevenReader) -> u64 fails { ArchiveFault } {
 }
 
 /// A number of things that are listed one by one, so there cannot be more than bytes (or bits) in the header.
-fn SevenReader.count(mut r: SevenReader) -> u64 fails { ArchiveFault } {
+fn SevenReader.count(mut r: SevenReader) -> u64 fails { opah.codecs.ArchiveFault } {
     let n = r.number()?
-    if n > r.data.len() * 8 { fail ArchiveFault.NotRead }
+    if n > r.data.len() * 8 { fail opah.codecs.ArchiveFault.NotRead }
     n
 }
 
-fn SevenReader.bits(mut r: SevenReader, n: u64) -> Vec<bool> fails { ArchiveFault } {
+fn SevenReader.bits(mut r: SevenReader, n: u64) -> Vec<bool> fails { opah.codecs.ArchiveFault } {
     let v: Vec<bool> = Vec.with_capacity(n)
     let b: u8 = 0
     for i in 0..n {
@@ -80,22 +80,22 @@ fn SevenReader.bits(mut r: SevenReader, n: u64) -> Vec<bool> fails { ArchiveFaul
     v
 }
 
-fn SevenReader.all_or_bits(mut r: SevenReader, n: u64) -> Vec<bool> fails { ArchiveFault } {
+fn SevenReader.all_or_bits(mut r: SevenReader, n: u64) -> Vec<bool> fails { opah.codecs.ArchiveFault } {
     if r.byte()? != 0 { Vec.filled(n, true) } else { r.bits(n)? }
 }
 
-fn SevenReader.crcs(mut r: SevenReader, n: u64) -> Vec<Option<u32>> fails { ArchiveFault } {
+fn SevenReader.crcs(mut r: SevenReader, n: u64) -> Vec<Option<u32>> fails { opah.codecs.ArchiveFault } {
     let there = r.all_or_bits(n)?
     let v: Vec<Option<u32>> = []
     for t in there { v.push(if t { .Some(std.bytes.load_u32_le(r.bytes(4)?.view_of(), 0)) } else { .None }) }
     v
 }
 
-fn SevenReader.want(mut r: SevenReader, id: u64) fails { ArchiveFault } { if r.number()? != id { fail ArchiveFault.NotRead } }
+fn SevenReader.want(mut r: SevenReader, id: u64) fails { opah.codecs.ArchiveFault } { if r.number()? != id { fail opah.codecs.ArchiveFault.NotRead } }
 
 struct SevenStreams { packs: Vec<(u64, u64)>, folders: Vec<SevenFolder>, counts: Vec<u64>, sizes: Vec<u64>, crcs: Vec<Option<u32>> }
 
-fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { ArchiveFault } {
+fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { opah.codecs.ArchiveFault } {
     let s = SevenStreams { packs: [], folders: [], counts: [], sizes: [], crcs: [] }
     let id = r.number()?
     if id == 6 {
@@ -105,7 +105,7 @@ fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { ArchiveFault 
         if id == 9 {
             for _i in 0..n {
                 let size = r.number()?
-                if size > 1 << 62 || at > 1 << 62 { fail ArchiveFault.NotRead }
+                if size > 1 << 62 || at > 1 << 62 { fail opah.codecs.ArchiveFault.NotRead }
                 s.packs.push((at, size))
                 at += size
             }
@@ -115,20 +115,20 @@ fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { ArchiveFault 
             let _ = r.crcs(n)?
             id = r.number()?
         }
-        if id != 0 { fail ArchiveFault.NotRead }
+        if id != 0 { fail opah.codecs.ArchiveFault.NotRead }
         id = r.number()?
     }
     if id == 7 {
         r.want(11)?
         let n = r.count()?
-        if r.byte()? != 0 { fail ArchiveFault.NotRead }
+        if r.byte()? != 0 { fail opah.codecs.ArchiveFault.NotRead }
         let pack: u64 = 0
         for _i in 0..n {
             let f = r.folder(pack)?
             pack += f.packs
             s.folders.push(f)
         }
-        if pack > s.packs.len() { fail ArchiveFault.NotRead }
+        if pack > s.packs.len() { fail opah.codecs.ArchiveFault.NotRead }
         r.want(12)?
         for i in 0..n {
             for _k in 0..s.folders[i].coders.len() { s.folders[i].sizes.push(r.number()?) }
@@ -139,7 +139,7 @@ fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { ArchiveFault 
             for i in 0..n { s.folders[i].crc = crcs[i] }
             id = r.number()?
         }
-        if id != 0 { fail ArchiveFault.NotRead }
+        if id != 0 { fail opah.codecs.ArchiveFault.NotRead }
         id = r.number()?
     }
     for f in s.folders { s.counts.push(1) }
@@ -153,9 +153,9 @@ fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { ArchiveFault 
             if s.counts[i] == 0 { continue }
             let left = s.folders[i].size()
             for k in 1..s.counts[i] {
-                if id != 9 { fail ArchiveFault.NotRead }
+                if id != 9 { fail opah.codecs.ArchiveFault.NotRead }
                 let size = r.number()?
-                if size > left { fail ArchiveFault.NotRead }
+                if size > left { fail opah.codecs.ArchiveFault.NotRead }
                 s.sizes.push(size)
                 left -= size
             }
@@ -177,7 +177,7 @@ fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { ArchiveFault 
                 k += 1
             }
         }
-        if id != 0 { fail ArchiveFault.NotRead }
+        if id != 0 { fail opah.codecs.ArchiveFault.NotRead }
         id = r.number()?
     } else {
         for f in s.folders {
@@ -185,17 +185,17 @@ fn SevenReader.streams(mut r: SevenReader) -> SevenStreams fails { ArchiveFault 
             s.crcs.push(f.crc)
         }
     }
-    if id != 0 { fail ArchiveFault.NotRead }
+    if id != 0 { fail opah.codecs.ArchiveFault.NotRead }
     s
 }
 
 /// The size of what comes out at the end.
 fn SevenFolder.size(f: SevenFolder) -> u64 { if f.main < f.sizes.len() { f.sizes[f.main] } else { 0 } }
 
-fn SevenReader.folder(mut r: SevenReader, first_pack: u64) -> SevenFolder fails { ArchiveFault } {
+fn SevenReader.folder(mut r: SevenReader, first_pack: u64) -> SevenFolder fails { opah.codecs.ArchiveFault } {
     let f = SevenFolder { coders: [], fed_by: [], packed: [], main: 0, sizes: [], crc: .None, first_pack, packs: 0 }
     let n = r.number()?
-    if n == 0 || n > 32 { fail ArchiveFault.NotRead }
+    if n == 0 || n > 32 { fail opah.codecs.ArchiveFault.NotRead }
     let ins: u64 = 0
     for _i in 0..n {
         let head = r.byte()?.to_u64()
@@ -204,7 +204,7 @@ fn SevenReader.folder(mut r: SevenReader, first_pack: u64) -> SevenFolder fails 
         let many = head & 0x10 != 0
         let c = SevenCoder { id, props: [], ins: if many { r.number()? } else { 1 }, first_in: ins }
         // (several outputs were only ever written by a version nobody has any more)
-        if many && r.number()? != 1 || c.ins > 32 || head & 0x80 != 0 { fail ArchiveFault.NotRead }
+        if many && r.number()? != 1 || c.ins > 32 || head & 0x80 != 0 { fail opah.codecs.ArchiveFault.NotRead }
         if head & 0x20 != 0 {
             let len = r.number()?
             c.props = r.bytes(len)?
@@ -220,19 +220,19 @@ fn SevenReader.folder(mut r: SevenReader, first_pack: u64) -> SevenFolder fails 
     for _i in 1..n {
         let to = r.number()?
         let from = r.number()?
-        if to >= ins || from >= n || is_used[from] || f.fed_by[to] is .Some(_) { fail ArchiveFault.NotRead }
+        if to >= ins || from >= n || is_used[from] || f.fed_by[to] is .Some(_) { fail opah.codecs.ArchiveFault.NotRead }
         f.fed_by[to] = .Some(from)
         is_used[from] = true
     }
     for i in 0..n { if !is_used[i] { f.main = i } }
-    if ins < n - 1 { fail ArchiveFault.NotRead }
+    if ins < n - 1 { fail opah.codecs.ArchiveFault.NotRead }
     f.packs = ins - (n - 1)
     if f.packs == 1 {
         for i in 0..ins { if f.fed_by[i] is .None { f.packed[i] = 0 } }
     } else {
         for k in 0..f.packs {
             let i = r.number()?
-            if i >= ins || f.fed_by[i] is .Some(_) { fail ArchiveFault.NotRead }
+            if i >= ins || f.fed_by[i] is .Some(_) { fail opah.codecs.ArchiveFault.NotRead }
             f.packed[i] = k
         }
     }
@@ -298,16 +298,16 @@ fn utf16_of(s: str) -> Vec<u8> {
     out
 }
 
-pub fn read_seven(data: [u8], password: str) -> SevenArchive fails { ArchiveFault } {
-    if data.len < 32 || std.bytes.load_u32_be(data, 0) != 0x377ABCAF || data[4] != 0x27 || data[5] != 0x1c { fail ArchiveFault.NotRead }
-    if std.hash.crc32(data[12..32]) != std.bytes.load_u32_le(data, 8) { fail ArchiveFault.NotRead }
+pub fn read_seven(data: [u8], password: str) -> SevenArchive fails { opah.codecs.ArchiveFault } {
+    if data.len < 32 || std.bytes.load_u32_be(data, 0) != 0x377ABCAF || data[4] != 0x27 || data[5] != 0x1c { fail opah.codecs.ArchiveFault.NotRead }
+    if std.hash.crc32(data[12..32]) != std.bytes.load_u32_le(data, 8) { fail opah.codecs.ArchiveFault.NotRead }
     let at = std.bytes.load_u64_le(data, 12)
     let size = std.bytes.load_u64_le(data, 20)
     let a = SevenArchive { items: [], folders: [], packs: [] }
     if size == 0 { return a }
-    if at > data.len - 32 || size > data.len - 32 - at { fail ArchiveFault.NotRead }
+    if at > data.len - 32 || size > data.len - 32 - at { fail opah.codecs.ArchiveFault.NotRead }
     let head = data[32 + at..32 + at + size].to_vec()
-    if std.hash.crc32(head.view_of()) != std.bytes.load_u32_le(data, 28) { fail ArchiveFault.NotRead }
+    if std.hash.crc32(head.view_of()) != std.bytes.load_u32_le(data, 28) { fail opah.codecs.ArchiveFault.NotRead }
     let was_locked = false
     loop {
         let r = SevenReader { data: move head, at: 0 }
@@ -317,15 +317,15 @@ pub fn read_seven(data: [u8], password: str) -> SevenArchive fails { ArchiveFaul
             a.read_header(mut r)?
             return a
         }
-        if id != 23 { fail if was_locked { ArchiveFault.WrongPassword } else { ArchiveFault.NotRead } }
+        if id != 23 { fail if was_locked { opah.codecs.ArchiveFault.WrongPassword } else { opah.codecs.ArchiveFault.NotRead } }
         let s = r.streams()?
-        if s.folders.len() != 1 { fail ArchiveFault.NotRead }
+        if s.folders.len() != 1 { fail opah.codecs.ArchiveFault.NotRead }
         let f: view SevenFolder = s.folders[0]
-        if f.size() > 268435456 { fail ArchiveFault.TooLarge }
+        if f.size() > 268435456 { fail opah.codecs.ArchiveFault.TooLarge }
         let plain: Vec<u8> = []
         was_locked = f.is_locked()
-        try { unpack_seven_folder(data, f, s.packs.view_of(), password, { x => plain.push_bytes(x); true })? } catch { e => fail if was_locked && e is .NotRead { ArchiveFault.WrongPassword } else { e } }
-        if f.crc is .Some(c) { if std.hash.crc32(plain.view_of()) != c { fail if was_locked { ArchiveFault.WrongPassword } else { ArchiveFault.NotRead } } }
+        try { unpack_seven_folder(data, f, s.packs.view_of(), password, { x => plain.push_bytes(x); true })? } catch { e => fail if was_locked && e is .NotRead { opah.codecs.ArchiveFault.WrongPassword } else { e } }
+        if f.crc is .Some(c) { if std.hash.crc32(plain.view_of()) != c { fail if was_locked { opah.codecs.ArchiveFault.WrongPassword } else { opah.codecs.ArchiveFault.NotRead } } }
         head = move plain
     }
 }
@@ -335,7 +335,7 @@ fn SevenFolder.is_locked(f: SevenFolder) -> bool {
     false
 }
 
-fn SevenArchive.read_header(mut a: SevenArchive, mut r: SevenReader) fails { ArchiveFault } {
+fn SevenArchive.read_header(mut a: SevenArchive, mut r: SevenReader) fails { opah.codecs.ArchiveFault } {
     let id = r.number()?
     if id == 2 {
         // (properties of the archive, which nobody writes)
@@ -367,7 +367,7 @@ fn SevenArchive.read_header(mut a: SevenArchive, mut r: SevenReader) fails { Arc
             if kind == 0 { break }
             let size = r.number()?
             let end = r.at.saturating_add(size)
-            if end > r.data.len() { fail ArchiveFault.NotRead }
+            if end > r.data.len() { fail opah.codecs.ArchiveFault.NotRead }
             match kind {
                 14 => {
                     is_empty = r.bits(n)?
@@ -381,7 +381,7 @@ fn SevenArchive.read_header(mut a: SevenArchive, mut r: SevenReader) fails { Arc
                     for _i in 0..n {
                         let at = r.at
                         loop {
-                            if at + 2 > end { fail ArchiveFault.NotRead }
+                            if at + 2 > end { fail opah.codecs.ArchiveFault.NotRead }
                             if r.data[at] == 0 && r.data[at + 1] == 0 { break }
                             at += 2
                         }
@@ -401,7 +401,7 @@ fn SevenArchive.read_header(mut a: SevenArchive, mut r: SevenReader) fails { Arc
             }
             r.at = end
         }
-        if names.len() != n { fail ArchiveFault.NotRead }
+        if names.len() != n { fail opah.codecs.ArchiveFault.NotRead }
         let folder: u64 = 0
         let in_folder: u64 = 0
         let stream: u64 = 0
@@ -421,7 +421,7 @@ fn SevenArchive.read_header(mut a: SevenArchive, mut r: SevenReader) fails { Arc
                     in_folder = 0
                     place = 0
                 }
-                if folder == s.folders.len() || stream >= s.sizes.len() { fail ArchiveFault.NotRead }
+                if folder == s.folders.len() || stream >= s.sizes.len() { fail opah.codecs.ArchiveFault.NotRead }
                 it.size = s.sizes[stream]
                 it.crc = s.crcs[stream]
                 it.unit = folder
@@ -443,7 +443,7 @@ fn SevenArchive.read_header(mut a: SevenArchive, mut r: SevenReader) fails { Arc
     a.packs = move s.packs
 }
 
-fn branch_of(id: u64, props: [u8]) -> Option<BranchKind> {
+fn branch_of(id: u64, props: [u8]) -> Option<opah.codecs.BranchKind> {
     match id {
         3 => .Some(.Delta { step: if props.len > 0 { props[0].to_u64() + 1 } else { 1 } })
         4 | 0x03030103 => .Some(.X86)
@@ -458,18 +458,18 @@ fn branch_of(id: u64, props: [u8]) -> Option<BranchKind> {
 
 /// Unpacks one folder. The filters at its end run on what comes by; whatever has several inputs, or is locked, is put together in
 /// memory.
-fn unpack_seven_folder(data: [u8], f: SevenFolder, packs: [(u64, u64)], password: str, sink: |[u8]| -> bool) fails { ArchiveFault } {
-    let filters: Vec<BranchFilter> = []
+fn unpack_seven_folder(data: [u8], f: SevenFolder, packs: [(u64, u64)], password: str, sink: |[u8]| -> bool) fails { opah.codecs.ArchiveFault } {
+    let filters: Vec<opah.codecs.BranchFilter> = []
     let c = f.main
     loop {
         let Some(kind) = branch_of(f.coders[c].id, f.coders[c].props.view_of()) else { break }
-        filters.push(BranchFilter.new(kind))
+        filters.push(opah.codecs.BranchFilter.new(kind))
         let Some(from) = f.fed_by[f.coders[c].first_in] else {
             c = std.u64.MAX
             break
         }
         c = from
-        if filters.len() > 32 { fail ArchiveFault.NotRead }
+        if filters.len() > 32 { fail opah.codecs.ArchiveFault.NotRead }
     }
     // (the last filter in the graph is the first the bytes come through)
     filters.reverse()
@@ -494,14 +494,14 @@ fn unpack_seven_folder(data: [u8], f: SevenFolder, packs: [(u64, u64)], password
 }
 
 /// The input `i` of the folder as one piece.
-fn seven_input(data: [u8], f: SevenFolder, packs: [(u64, u64)], i: u64, password: str) -> Vec<u8> fails { ArchiveFault } {
+fn seven_input(data: [u8], f: SevenFolder, packs: [(u64, u64)], i: u64, password: str) -> Vec<u8> fails { opah.codecs.ArchiveFault } {
     if f.fed_by[i] is .Some(from) {
-        if f.sizes[from] > MOST_UNPACKED { fail ArchiveFault.TooLarge }
+        if f.sizes[from] > MOST_UNPACKED { fail opah.codecs.ArchiveFault.TooLarge }
         let out: Vec<u8> = Vec.with_capacity(std.num.min<u64>(f.sizes[from], 1u64 << 28))
         // (a filter in the middle of a graph runs over the whole piece)
         if branch_of(f.coders[from].id, f.coders[from].props.view_of()) is .Some(kind) {
             let whole = seven_input(data, f, packs, f.coders[from].first_in, password)?
-            let filter = BranchFilter.new(kind)
+            let filter = opah.codecs.BranchFilter.new(kind)
             filter.feed(whole.view_of(), true, mut out)
         } else {
             run_seven_coder(data, f, packs, from, password, { x => out.push_bytes(x); true })?
@@ -509,19 +509,19 @@ fn seven_input(data: [u8], f: SevenFolder, packs: [(u64, u64)], i: u64, password
         return out
     }
     let (at, size) = packs[f.first_pack + f.packed[i]]
-    if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+    if at > data.len || size > data.len - at { fail opah.codecs.ArchiveFault.NotRead }
     data[at..at + size].to_vec()
 }
 
-fn run_seven_coder(data: [u8], f: SevenFolder, packs: [(u64, u64)], c: u64, password: str, sink: |[u8]| -> bool) fails { ArchiveFault } {
+fn run_seven_coder(data: [u8], f: SevenFolder, packs: [(u64, u64)], c: u64, password: str, sink: |[u8]| -> bool) fails { opah.codecs.ArchiveFault } {
     let input = if c == std.u64.MAX { f.coders.len() } else { f.coders[c].first_in }
     if c != std.u64.MAX && f.coders[c].id == SEVEN_BCJ2 {
-        if f.coders[c].ins != 4 { fail ArchiveFault.NotRead }
+        if f.coders[c].ins != 4 { fail opah.codecs.ArchiveFault.NotRead }
         let main = seven_input(data, f, packs, input, password)?
         let calls = seven_input(data, f, packs, input + 1, password)?
         let jumps = seven_input(data, f, packs, input + 2, password)?
         let real = seven_input(data, f, packs, input + 3, password)?
-        unpack_bcj2(main.view_of(), calls.view_of(), jumps.view_of(), real.view_of(), f.sizes[c], { x => sink(x) })?
+        opah.codecs.unpack_bcj2(main.view_of(), calls.view_of(), jumps.view_of(), real.view_of(), f.sizes[c], { x => sink(x) })?
         return
     }
     // A filter that reads a packed stream itself has no coder before it.
@@ -529,79 +529,79 @@ fn run_seven_coder(data: [u8], f: SevenFolder, packs: [(u64, u64)], c: u64, pass
         for i in 0..f.fed_by.len() {
             if f.fed_by[i] is .None {
                 let (at, size) = packs[f.first_pack + f.packed[i]]
-                if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+                if at > data.len || size > data.len - at { fail opah.codecs.ArchiveFault.NotRead }
                 feed_in_parts(data[at..at + size], { x => sink(x) })?
                 return
             }
         }
-        fail ArchiveFault.NotRead
+        fail opah.codecs.ArchiveFault.NotRead
     }
     if f.fed_by[input] is .Some(_) {
         let src = seven_input(data, f, packs, input, password)?
         unpack_seven_coder(src.view_of(), f.coders[c], f.sizes[c], password, { x => sink(x) })?
     } else {
         let (at, size) = packs[f.first_pack + f.packed[input]]
-        if at > data.len || size > data.len - at { fail ArchiveFault.NotRead }
+        if at > data.len || size > data.len - at { fail opah.codecs.ArchiveFault.NotRead }
         unpack_seven_coder(data[at..at + size], f.coders[c], f.sizes[c], password, { x => sink(x) })?
     }
 }
 
-fn feed_in_parts(data: [u8], sink: |[u8]| -> bool) fails { ArchiveFault } {
+fn feed_in_parts(data: [u8], sink: |[u8]| -> bool) fails { opah.codecs.ArchiveFault } {
     let at: u64 = 0
     while at < data.len {
         let n = std.num.min<u64>(1048576, data.len - at)
-        if !sink(data[at..at + n]) { fail ArchiveFault.Stopped }
+        if !sink(data[at..at + n]) { fail opah.codecs.ArchiveFault.Stopped }
         at += n
     }
 }
 
-fn unpack_seven_coder(src: [u8], c: SevenCoder, size: u64, password: str, sink: |[u8]| -> bool) fails { ArchiveFault } {
+fn unpack_seven_coder(src: [u8], c: SevenCoder, size: u64, password: str, sink: |[u8]| -> bool) fails { opah.codecs.ArchiveFault } {
     let props: [u8] = c.props.view_of()
     match c.id {
         SEVEN_COPY => {
-            if src.len < size { fail ArchiveFault.NotRead }
+            if src.len < size { fail opah.codecs.ArchiveFault.NotRead }
             feed_in_parts(src[0..size], { x => sink(x) })?
         }
-        SEVEN_LZMA => unpack_lzma(src, props, size, { x => sink(x) })?
+        SEVEN_LZMA => opah.codecs.unpack_lzma(src, props, size, { x => sink(x) })?
         SEVEN_LZMA2 => {
-            if props.len < 1 { fail ArchiveFault.NotRead }
-            unpack_lzma2(src, props[0], size, { x => sink(x) })?
+            if props.len < 1 { fail opah.codecs.ArchiveFault.NotRead }
+            opah.codecs.unpack_lzma2(src, props[0], size, { x => sink(x) })?
         }
-        SEVEN_PPMD => unpack_ppmd(src, props, size, { x => sink(x) })?
+        SEVEN_PPMD => opah.codecs.unpack_ppmd(src, props, size, { x => sink(x) })?
         SEVEN_BZIP2 => {
-            let _ = unpack_bzip2(src, { x => sink(x) })?
+            let _ = opah.codecs.unpack_bzip2(src, { x => sink(x) })?
         }
         SEVEN_DEFLATE => {
-            if size > MOST_UNPACKED { fail ArchiveFault.TooLarge }
-            let plain = try { std.compress.deflate.inflate(src, std.compress.deflate.Options { max_out: size })? } catch { _e => fail ArchiveFault.NotRead }
-            if plain.len() != size { fail ArchiveFault.NotRead }
+            if size > MOST_UNPACKED { fail opah.codecs.ArchiveFault.TooLarge }
+            let plain = try { std.compress.deflate.inflate(src, std.compress.deflate.Options { max_out: size })? } catch { _e => fail opah.codecs.ArchiveFault.NotRead }
+            if plain.len() != size { fail opah.codecs.ArchiveFault.NotRead }
             feed_in_parts(plain.view_of(), { x => sink(x) })?
         }
-        SEVEN_DEFLATE64 => unpack_deflate64(src, size, { x => sink(x) })?
+        SEVEN_DEFLATE64 => opah.codecs.unpack_deflate64(src, size, { x => sink(x) })?
         SEVEN_ZSTD => {
-            if size > MOST_UNPACKED { fail ArchiveFault.TooLarge }
-            let plain = try { std.compress.zstd.decompress(src, size)? } catch { _e => fail ArchiveFault.NotRead }
-            if plain.len() != size { fail ArchiveFault.NotRead }
+            if size > MOST_UNPACKED { fail opah.codecs.ArchiveFault.TooLarge }
+            let plain = try { std.compress.zstd.decompress(src, size)? } catch { _e => fail opah.codecs.ArchiveFault.NotRead }
+            if plain.len() != size { fail opah.codecs.ArchiveFault.NotRead }
             feed_in_parts(plain.view_of(), { x => sink(x) })?
         }
         SEVEN_AES => {
-            if password == "" { fail ArchiveFault.Locked }
+            if password == "" { fail opah.codecs.ArchiveFault.Locked }
             let plain = src[0..src.len & ~15u64].to_vec()
-            if props.len < 2 { fail ArchiveFault.NotRead }
+            if props.len < 2 { fail opah.codecs.ArchiveFault.NotRead }
             let a = props[0].to_u64()
             let b = props[1].to_u64()
             let salt_size = (a >> 7) + (b >> 4)
             let iv_size = ((a >> 6) & 1) + (b & 15)
-            if props.len < 2 + salt_size + iv_size || iv_size > 16 || (a & 63) > 24 && (a & 63) != 63 { fail ArchiveFault.NotRead }
+            if props.len < 2 + salt_size + iv_size || iv_size > 16 || (a & 63) > 24 && (a & 63) != 63 { fail opah.codecs.ArchiveFault.NotRead }
             let iv: [u8; 16] = [0; 16]
             for i in 0..iv_size { iv[i] = props[2 + salt_size + i] }
             let key = seven_key(password, props[2..2 + salt_size], a & 63)
             let bytes: [u8] = plain.view_of_mut()
-            unlock_chain(AesKey.new(key), iv, mut bytes)
-            if plain.len() < size { fail ArchiveFault.NotRead }
+            opah.codecs.unlock_chain(opah.codecs.AesKey.new(key), iv, mut bytes)
+            if plain.len() < size { fail opah.codecs.ArchiveFault.NotRead }
             feed_in_parts(plain.view_of()[0..size], { x => sink(x) })?
         }
-        _ => fail ArchiveFault.NotRead
+        _ => fail opah.codecs.ArchiveFault.NotRead
     }
 }
 
@@ -635,7 +635,7 @@ fn seven_key(password: str, salt: [u8], rounds: u64) -> [u8; 32] {
 }
 
 /// Unpacks the items that are wanted.
-fn unpack_seven(data: [u8], a: SevenArchive, wanted: [bool], password: str, mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { ArchiveFault } {
+fn unpack_seven(data: [u8], a: SevenArchive, wanted: [bool], password: str, mut u: Unpacker, progress: Progress) needs { std.os.Libc } fails { opah.codecs.ArchiveFault } {
     let by_folder: Vec<Vec<u64>> = []
     for _f in a.folders { by_folder.push([]) }
     for i in 0..a.items.len() {
@@ -655,9 +655,9 @@ fn unpack_seven(data: [u8], a: SevenArchive, wanted: [bool], password: str, mut 
         } catch {
             e => if !(e is .Stopped && u.fault is .None && cut.is_done()) {
                 let real = u.fault_of(e)
-                fail if locked && real is .NotRead { ArchiveFault.WrongPassword } else { real }
+                fail if locked && real is .NotRead { opah.codecs.ArchiveFault.WrongPassword } else { real }
             }
         }
-        if !cut.is_done() { fail ArchiveFault.NotRead }
+        if !cut.is_done() { fail opah.codecs.ArchiveFault.NotRead }
     }
 }

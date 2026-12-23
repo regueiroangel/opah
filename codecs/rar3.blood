@@ -1,7 +1,7 @@
 /// The compression of RAR 2.9 to 4: LZ blocks and PPMd blocks, with small programs that undo filters. Only the programs WinRAR ships
 /// are known, and they run as code of our own. After rarchive (MIT, Copyright (c) 2026 Özer Güzel), whose layout of the bits follows
 /// the `rars` crate and libarchive.
-namespace opah
+namespace opah.codecs
 
 const RAR3_TABLE: u64 = 404
 const RAR3_LEN_BASE: [u64; 28] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224]

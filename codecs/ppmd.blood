@@ -1,7 +1,7 @@
 /// PPMd, variant H, as 7z and RAR 3 use it: a model of what follows the last few bytes, kept in one piece of memory of its own.
 /// Ported from rarchive (MIT, Copyright (c) 2026 Özer Güzel), which follows Dmitry Shkarin's PPMd and Igor Pavlov's Ppmd7, both in
 /// the public domain.
-namespace opah
+namespace opah.codecs
 
 const PPMD_MAX_FREQ: u32 = 124
 const PPMD_INDEXES: u64 = 38

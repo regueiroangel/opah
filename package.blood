@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     entry: "opah.main"
     ffi: Ffi { symbols: ["blood_ui_post_event", "newlocale", "strxfrm_l", "LCMapStringEx", "GetLastError", "MoveFileExW", "CreateSymbolicLinkW", "GetFileAttributesW", "SetFileAttributesW", "CreateFileW", "CloseHandle", "SetFileTime", "DeviceIoControl", "GetDiskFreeSpaceExW", "GetLogicalDrives", "GetCurrentDirectoryW", "GetDriveTypeW", "GetVolumeInformationW", "OpenProcessToken", "GetTokenInformation", "sync", "renameatx_np", "syncfs", "renameat2", "copy_file_range", "symlink", "readlink", "utimensat", "chmod", "setxattr", "removexattr", "statvfs"] }
-    deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "tar", source: .Blood }, Dep { name: "xz", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "image", source: .Blood }, Dep { name: "svg", source: .Blood }, Dep { name: "syntax", source: .Blood }]
+    deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "opah.codecs" }, Dep { name: "tar", source: .Blood }, Dep { name: "xz", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "image", source: .Blood }, Dep { name: "svg", source: .Blood }, Dep { name: "syntax", source: .Blood }]
 }
