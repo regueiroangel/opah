@@ -47,7 +47,7 @@ again from Rust in Blood, with a window that is drawn on the graphics card and n
 
 ## Status
 
-**0.1.0, the first version.** Expect rough edges, and keep a backup of what you cannot lose, as with any young program that moves files.
+**0.1.1, an early version.** Expect rough edges, and keep a backup of what you cannot lose, as with any young program that moves files.
 
 | System | How far it is |
 |---|---|

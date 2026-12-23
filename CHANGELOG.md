@@ -5,6 +5,13 @@ The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), th
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-23
+
+### Fixed
+
+- The back and forward buttons of the mouse now go back and forward.
+- On macOS, releasing one of those buttons no longer counts as releasing the middle button.
+
 ## [0.1.0] - 2026-12-23
 
 The first version: rustyfiles, as of its commit 5af6b4a9, written again in Blood.
@@ -22,5 +29,6 @@ The first version: rustyfiles, as of its commit 5af6b4a9, written again in Blood
 - A command line with everything but the window.
 - Builds for Linux and, hardly tried, Windows and macOS: see [docs/status.md](docs/status.md).
 
-[Unreleased]: https://github.com/regueiroangel/opah/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/regueiroangel/opah/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/regueiroangel/opah/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/regueiroangel/opah/releases/tag/v0.1.0

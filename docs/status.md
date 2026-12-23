@@ -1,6 +1,6 @@
 # Status
 
-What was tried, what was not, and what is missing, as of version 0.1.0.
+What was tried, what was not, and what is missing, as of version 0.1.1.
 
 ## Linux
 
@@ -11,6 +11,9 @@ English, Japanese, Arabic, Hebrew, Russian, French, German and Spanish.
   back to its own.
 - The desktop and the dock take their place through X11. Without Xwayland they do not work.
 - *Connect to a server…* for SMB, FTP, WebDAV, NFS and MTP was written against `gio` but not tried with a real server. SFTP was.
+
+- The back and forward buttons of the mouse were tried with events sent to the window on Xwayland, not with a real mouse on Wayland, and
+  not at all on Windows or macOS.
 
 ## Windows
 
