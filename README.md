@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/regueiroangel/opah.svg)](https://bloodpkg.org/pkg/regueiroangel/opah/)
+
 <p align="center">
   <img src="assets/opah.svg" alt="" width="128">
 </p>
