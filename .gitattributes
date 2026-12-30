@@ -6,6 +6,10 @@
 *.py linguist-detectable=false
 *.sh linguist-detectable=false
 *.ps1 linguist-detectable=false
+*.iss linguist-detectable=false
+# A compiler wrapper and a header for the mingw build, not the program.
+tools/cc linguist-detectable=false
+tools/windows/*.h linguist-detectable=false
 pkg/** linguist-vendored
 app/word_tables.blood linguist-generated
 app/lines.blood linguist-generated
